@@ -1,0 +1,14 @@
+[Unit]
+Description=CMS Voice Training (Open Source)
+After=network.target docker.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/cms-voice-trainer-oss
+ExecStart=/usr/bin/node /opt/cms-voice-trainer-oss/server.js
+Restart=always
+EnvironmentFile=-/opt/cms-voice-trainer-oss/.env
+
+[Install]
+WantedBy=multi-user.target

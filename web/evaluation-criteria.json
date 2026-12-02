@@ -1,0 +1,50 @@
+[
+  {
+    "key": "showingprofessionali",
+    "label": "Showing professionalism and empathy",
+    "icon": "📊",
+    "description": "Acknowledging customer vulnerabilities (e.g. domestic abuse, financial hardship, health issues) and signpost/respond appropriately,\nFully considering whether the case should be sent to the Specialist Case Team where domestic abuse is identified,\nEffectively controling the call,\nRemaining impartial and free from personal opinions, \nCommunicating in a supportive manner by demonstrating empathy and acknowledging their concerns, \nMaintaining a professional and neutral tone, ensuring a balance between being overly familiar and overly formal, \nKeeping language free from internal jargon,​ \nExplaining silences or holds during the call, including estimated wait time,​ \nApologising for poor service i.e. missed callbacks, inaccurate information,\nAddressing the customers concerns effectively"
+  },
+  {
+    "key": "securitycheck",
+    "label": "Security check",
+    "icon": "📊",
+    "description": "Asking questions from the Security questions screen. These should include questions from the following: the name and DOB of any child that they are paying child maintenance for; the type and date of any recent interactions; their SCIN if not used as part of the ID process."
+  },
+  {
+    "key": "verifyingcustomercon",
+    "label": "Verifying customer contact details",
+    "icon": "📊",
+    "description": "Verifying address, phone and/or email\nExplaining why to customer why they are doing this."
+  },
+  {
+    "key": "listeningandaskingqu",
+    "label": "Listening and asking questions to understand customer's needs",
+    "icon": "📊",
+    "description": "Allowing the customer the opportunity to explain purpose of call and/or needs without interruption, \nActively listening to customer needs\nAsking questions for clarification\nPlaying-back to ensure understanding"
+  },
+  {
+    "key": "consideringallinform",
+    "label": "Considering all information",
+    "icon": "📊",
+    "description": "Considering all evidence and information provided before responding\nReferring to legislation and guidance where appropriate\nTaking reasonable steps to progress the case and spot opportunities to progress\n"
+  },
+  {
+    "key": "ownership",
+    "label": "Ownership",
+    "icon": "📊",
+    "description": "Using language that demonstrates ownership, \nAvoiding blaming systems or signposting to external bodies i.e. MP or HMRC, \nAvoiding passive and vague explanations/language\nAvoiding distancing from previous actions/next steps\nProviding full, accurate and clear information, \nProactively communicating relevant information, eliminating the need for customer prompts, \nExplaining reasons for decisions made and / or action taken, \nDiscussing opportunities for case progression and compliance,\nEnsuring customer understands processes and any exceptions. "
+  },
+  {
+    "key": "closingcall",
+    "label": "Closing call",
+    "icon": "📊",
+    "description": "Summarising the call\nChecking customers understanding of the current position and allowing further opportunity to ask questions\nExplaining next steps and timescales\nMaking customer aware of how they will be kept informed (if appropriate)\nClearly explaining any required actions / expectations of the customer"
+  },
+  {
+    "key": "digitalassistance",
+    "label": "Digital assistance",
+    "icon": "📊",
+    "description": "If customer called about something which can be done online:\nDirecting customer to self-serve on MCMC\nConfidently navigating customer on how to use online service\nTaking opportunity to promote benefits\nExploring the customers reasons for not using the online service and sensitively challenge\nSupporting the customer by ensuring the Cannot Self-serve flag is set on the case where appropriate"
+  }
+]

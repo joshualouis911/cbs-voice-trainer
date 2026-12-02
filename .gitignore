@@ -1,0 +1,38 @@
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Dependencies and build output
+node_modules/
+web/dist/
+dist/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Runtime data
+web/recordings/
+web/call-metrics.json
+*.log
+
+# Voice reference clips (real people's voices) - kept in S3, not Git
+gpu-voice-server/voices/*.wav
+gpu-voice-server/voices/.cosyvoice/
+
+# Model weights and caches
+models/
+model-cache/
+*.pt
+*.safetensors
+*.onnx
+
+# Local backups / editor files
+*.bak
+*.bak-*
+*.save
+*.cosy
+.DS_Store

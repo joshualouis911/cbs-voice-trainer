@@ -1,0 +1,910 @@
+"""
+CMS Voice Training â€” Open Source GPU Voice Server
+Whisper Large v3 (STT) + Chatterbox-Turbo (TTS) + Silero VAD (Turn Detection)
+"""
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import os
+import re
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import boto3
+import numpy as np
+import soundfile as sf
+import torch
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
+logger = logging.getLogger("voice-server")
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3")
+SAMPLE_RATE_IN = 16000
+SAMPLE_RATE_OUT = 24000
+VAD_THRESHOLD = 0.5
+SILENCE_DURATION_MS = 600           # was 1200 â€” biggest single perceived-latency win
+VOICES_DIR = Path(os.getenv("VOICES_DIR", "./voices"))
+AWS_REGION = os.getenv("AWS_REGION", "eu-west-2")
+LLM_MODEL_ID = os.getenv("LLM_MODEL_ID", "eu.anthropic.claude-haiku-4-5-20251001-v1:0")
+MIN_AUDIO_BYTES = int(os.getenv("MIN_AUDIO_BYTES", "12000"))
+AI_COOLDOWN_MS = int(os.getenv("AI_COOLDOWN_MS", "200"))
+
+#Streaming pipeline constants
+BARGE_IN_FRAMES = 4                 # consecutive VAD-positive frames (~32ms each) to
+                                    # confirm a real interruption, not echo/cough (~128ms)
+TTS_SEND_CHUNK = 8192               # bytes per binary frame: 4096 int16 @24k â‰ˆ 170ms
+MAX_CLAUSE_CHARS = 180             # force a flush on long run-ons lacking sentence punctuation
+
+# Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
+VOICE_CONDS: dict = {}
+
+# STT filters
+BACKCHANNEL = {
+    "yes", "yeah", "yep", "ok", "okay", "right", "sure", "mm", "mmm", "hmm",
+    "uh huh", "mhm", "ah", "oh", "um", "uh", "got it", "i see", "thanks",
+    "thank you", "bye", "no", "nope",
+}
+HALLUCINATIONS = {
+    "god bless you", "bless you", "thank you for watching", "thanks for watching",
+    "subscribe", "like and subscribe", "thank you for listening", "the end",
+    "subtitles by", "you", "so", "and", "but", "the", "a",
+}
+
+_SENT_END = re.compile(r"[.!?]+[\"')\]]?(?:\s|$)")
+
+# â”€â”€ Opening prompts (caller's first turn) â”€â”€
+TONE_OPENING = {
+    "nervous": "The phone is ringing and the caseworker has just answered. Introduce yourself nervously â€” stumble over your words, use 'um' and 'sorry to bother you'. Keep it to 2-3 sentences.",
+    "confused": "The phone is ringing and the caseworker has just answered. Introduce yourself but sound confused about why you're calling â€” 'I was told I need to ring about something to do with child maintenance?' Keep it to 2-3 sentences.",
+    "upset": "The phone is ringing and the caseworker has just answered. Introduce yourself sounding distressed â€” take a moment, sound like you've been dreading this call. Keep it to 2-3 sentences.",
+    "frustrated": "The phone is ringing and the caseworker has just answered. Introduce yourself impatiently â€” you've been trying to sort this out and you're fed up. Keep it to 2-3 sentences.",
+    "angry": "The phone is ringing and the caseworker has just answered. Introduce yourself angrily â€” you've been waiting weeks and you're furious. Keep it to 2-3 sentences.",
+    "distressed": "The phone is ringing and the caseworker has just answered. You can barely get your words out. Introduce yourself in broken, halting fragments, trailing off with '...', as if you're fighting back tears. Keep it to 2-3 short sentences.",
+}
+DEFAULT_OPENING = "The phone is ringing and the caseworker has just answered. Introduce yourself and explain why you are calling. Keep it to 2-3 sentences."
+
+VOICES_DIR.mkdir(parents=True, exist_ok=True)
+
+# EMOTION_MAP = {
+#     "neutral": 0.5,
+#     "calm": 0.4,
+#     "nervous": 0.3,
+#     "confused": 0.4,
+#     "frustrated": 0.7,
+#     "angry": 0.9,
+#     "upset": 0.7,
+#     "demanding": 0.8,
+# }
+
+EMOTION_MAP = {
+    "neutral":    {"exaggeration": 0.5,  "cfg_weight": 0.5},
+    "calm":       {"exaggeration": 0.4,  "cfg_weight": 0.5},
+    "nervous":    {"exaggeration": 0.5,  "cfg_weight": 0.4},
+    "confused":   {"exaggeration": 0.45, "cfg_weight": 0.45},
+    "frustrated": {"exaggeration": 0.7,  "cfg_weight": 0.45},
+    "angry":      {"exaggeration": 0.85, "cfg_weight": 0.5},
+    "upset":      {"exaggeration": 0.7,  "cfg_weight": 0.35},
+    "demanding":  {"exaggeration": 0.8,  "cfg_weight": 0.5},
+    "distressed": {"exaggeration": 0.7,  "cfg_weight": 0.3},   # sobbing / tearful
+}
+
+whisper_model = None
+chatterbox_model = None
+vad_model = None
+vad_utils = None
+bedrock_client = None
+
+
+def load_voice_references() -> dict[str, Path]:
+    refs: dict[str, Path] = {}
+    for f in VOICES_DIR.glob("*.wav"):
+        refs[f.stem] = f
+    if "british_male" not in refs:
+        logger.warning("No british_male.wav found in voices directory")
+    if "british_female" not in refs:
+        logger.warning("No british_female.wav found in voices directory")
+    return refs
+
+
+VOICE_REFERENCES = load_voice_references()
+
+
+def prepare_voice_conditionals() -> None:
+    """Prepare + cache speaker conditionals once at startup, and warm each voice.
+    Eliminates the per-utterance reference re-encode the old code paid every turn
+    (the old VOICE_EMBEDDINGS cache was never actually read at generation time).
+
+    FORK CAVEAT: the prepared-conditionals API is Chatterbox-fork specific. This
+    tries `chatterbox_model.prepare_conditionals(path)`; if your fork names it
+    differently (or lacks it), it falls back to warming the audio_prompt_path so
+    the first real turn still isn't cold."""
+    if chatterbox_model is None:
+        return
+    prep = getattr(chatterbox_model, "prepare_conditionals", None)
+    for key, path in VOICE_REFERENCES.items():
+        if not path.exists():
+            continue
+        try:
+            if callable(prep):
+                VOICE_CONDS[key] = prep(str(path))
+                logger.info("[Voices] cached conditionals: %s", key)
+            else:
+                _ = chatterbox_model.generate(text="warm up", audio_prompt_path=str(path))
+                logger.info("[Voices] warmed voice path: %s", key)
+        except Exception as e:
+            logger.warning("[Voices] conditionals prep failed for %s: %s", key, e)
+
+
+def _voice_kwargs(session) -> dict:
+    cond = VOICE_CONDS.get(session.voice_key)
+    if cond is not None:
+        return {"conditionals": cond}  # <-- adjust kwarg name to your fork's API
+    ref = VOICE_REFERENCES.get(session.voice_key)
+    if ref and ref.exists():
+        return {"audio_prompt_path": str(ref)}
+    return {}
+
+
+def normalize_voice_key(key: str | None) -> str:
+    if not key:
+        return "british_male"
+    aliases = {
+        "malebritish": "british_male",
+        "male_british": "british_male",
+        "britishmale": "british_male",
+        "femalebritish": "british_female",
+        "female_british": "british_female",
+        "britishfemale": "british_female",
+    }
+    return aliases.get(key, key)
+
+
+@dataclass
+class VoiceSession:
+    system_prompt: str = ""
+    voice_key: str = "british_male"
+    emotion: dict = field(default_factory=lambda: {"exaggeration": 0.5, "cfg_weight": 0.5})
+    conversation: list[dict[str, Any]] = field(default_factory=list)
+    audio_buffer: bytearray = field(default_factory=bytearray)
+    vad_buffer: bytearray = field(default_factory=bytearray)
+    is_speaking: bool = False
+    speech_started: bool = False
+    silence_start: float = 0.0
+    processing: bool = False
+    # streaming pipeline / barge-in state â”€â”€
+    ai_speaking: bool = False
+    barge_frames: int = 0
+    tts_task: "asyncio.Task | None" = None
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+app = FastAPI(title="CMS Voice Training - GPU Server")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def load_models() -> None:
+    global whisper_model, chatterbox_model, vad_model, vad_utils, bedrock_client
+
+    logger.info("Loading models on device: %s", DEVICE)
+
+    logger.info("Loading Whisper %s...", WHISPER_MODEL)
+    from faster_whisper import WhisperModel
+    whisper_model = WhisperModel(WHISPER_MODEL, device="cuda", compute_type="float16")
+    logger.info("Whisper loaded.")
+
+    logger.info("Loading Chatterbox-Turbo...")
+    from chatterbox.tts_turbo import ChatterboxTurboTTS
+    chatterbox_model = ChatterboxTurboTTS.from_pretrained(device=DEVICE)
+    # Optimise for faster inference
+    if DEVICE == "cuda":
+        try:
+            torch.backends.cudnn.benchmark = True
+            torch.set_float32_matmul_precision('medium')
+            logger.info("CUDA optimisations enabled.")
+        except Exception as e:
+            logger.warning("CUDA optimisation failed: %s", e)
+    logger.info("Chatterbox-Turbo loaded.")
+
+    logger.info("Loading Silero VAD...")
+    vad_model, vad_utils = torch.hub.load(
+        repo_or_dir="snakers4/silero-vad",
+        model="silero_vad",
+        force_reload=False,
+    )
+    logger.info("Silero VAD loaded.")
+
+    logger.info("Initializing Bedrock client...")
+    bedrock_client = boto3.client("bedrock-runtime", region_name=AWS_REGION)
+    logger.info("Bedrock client ready.")
+    logger.info("All models loaded successfully.")
+    # Prepare + cache voice conditionals AND warm each voice (incl. the reference
+    # path) in one pass. Replaces the old dead embedding cache + bare warm-up.
+    logger.info("Preparing voice conditionals / warming TTS...")
+    prepare_voice_conditionals()
+    logger.info("Voice prep complete.")
+
+
+@app.on_event("startup")
+async def startup() -> None:
+    load_models()
+
+
+# â”€â”€ Health â”€â”€
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "device": DEVICE,
+        "gpu": torch.cuda.get_device_name(0) if DEVICE == "cuda" else "none",
+        "vram_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1) if DEVICE == "cuda" else 0,
+        "models": {
+            "whisper": WHISPER_MODEL,
+            "tts": "chatterbox-turbo",
+            "vad": "silero-vad",
+        },
+        "voices": list(VOICE_REFERENCES.keys()),
+    }
+
+
+# â”€â”€ Voice Management â”€â”€
+@app.get("/voices")
+async def list_voices() -> dict[str, list[dict[str, Any]]]:
+    voices: list[dict[str, Any]] = []
+    for f in VOICES_DIR.glob("*.wav"):
+        try:
+            info = sf.info(str(f))
+            voices.append({
+                "key": f.stem,
+                "filename": f.name,
+                "duration": round(info.duration, 1),
+                "sampleRate": info.samplerate,
+                "channels": info.channels,
+            })
+        except Exception:
+            voices.append({"key": f.stem, "filename": f.name})
+    return {"voices": voices}
+
+
+@app.delete("/voices/{key}")
+async def delete_voice(key: str) -> dict[str, str]:
+    clean_key = normalize_voice_key(key)
+    path = VOICES_DIR / f"{clean_key}.wav"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Voice not found")
+    path.unlink()
+    VOICE_REFERENCES.pop(clean_key, None)
+    return {"deleted": clean_key}
+
+
+@app.get("/voices/{key}/play")
+async def play_voice(key: str):
+    clean_key = normalize_voice_key(key)
+    path = VOICES_DIR / f"{clean_key}.wav"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Voice not found")
+    return FileResponse(path, media_type="audio/wav")
+
+
+# â”€â”€ Config GET + POST â”€â”€
+@app.get("/config")
+async def get_config() -> dict[str, Any]:
+    return {
+        "silenceDurationMs": SILENCE_DURATION_MS,
+        "vadThreshold": VAD_THRESHOLD,
+        "minAudioBytes": MIN_AUDIO_BYTES,
+        "aiCooldownMs": AI_COOLDOWN_MS,
+        "sampleRateIn": SAMPLE_RATE_IN,
+        "sampleRateOut": SAMPLE_RATE_OUT,
+        "llmModelId": LLM_MODEL_ID,
+        "whisperModel": WHISPER_MODEL,
+        "voices": list(VOICE_REFERENCES.keys()),
+        "emotionMap": EMOTION_MAP,
+    }
+
+
+@app.post("/config")
+async def update_config(updates: dict) -> dict[str, Any]:
+    global SILENCE_DURATION_MS, VAD_THRESHOLD, MIN_AUDIO_BYTES, AI_COOLDOWN_MS
+    if "silenceDurationMs" in updates:
+        SILENCE_DURATION_MS = int(updates["silenceDurationMs"])
+    if "vadThreshold" in updates:
+        VAD_THRESHOLD = float(updates["vadThreshold"])
+    if "minAudioBytes" in updates:
+        MIN_AUDIO_BYTES = int(updates["minAudioBytes"])
+    if "aiCooldownMs" in updates:
+        AI_COOLDOWN_MS = int(updates["aiCooldownMs"])
+    if "emotionMap" in updates:
+        EMOTION_MAP.update(updates["emotionMap"])
+    logger.info(
+        "[Config] Updated: silence=%dms, vad=%s, minAudio=%d, cooldown=%dms",
+        SILENCE_DURATION_MS, VAD_THRESHOLD, MIN_AUDIO_BYTES, AI_COOLDOWN_MS,
+    )
+    return {
+        "updated": True,
+        "silenceDurationMs": SILENCE_DURATION_MS,
+        "vadThreshold": VAD_THRESHOLD,
+        "minAudioBytes": MIN_AUDIO_BYTES,
+        "aiCooldownMs": AI_COOLDOWN_MS,
+    }
+
+# â”€â”€ TTS Narration (non-realtime, returns full audio) â”€â”€
+@app.post("/narrate")
+async def narrate(request: dict):
+    """Generate speech for evaluation feedback narration with natural pacing."""
+    text = request.get("text", "")
+    voice_key = normalize_voice_key(request.get("voiceKey", "british_male"))
+
+    if not text:
+        raise HTTPException(status_code=400, detail="No text provided")
+
+    voice_ref = VOICE_REFERENCES.get(voice_key)
+    if not voice_ref or not voice_ref.exists():
+        voice_ref = None
+
+    logger.info("[Narrate] Generating: %s... (voice: %s)", text[:50], voice_key)
+
+    try:
+        import re
+        # Split into sentences
+        sentences = re.split(r'(?<=[.!?])\s+', text.strip())
+        # Merge very short fragments
+        merged = []
+        buf = ""
+        for s in sentences:
+            buf = (buf + " " + s).strip() if buf else s
+            if len(buf) > 15:
+                merged.append(buf)
+                buf = ""
+        if buf:
+            if merged:
+                merged[-1] = merged[-1] + " " + buf
+            else:
+                merged.append(buf)
+
+        generate_kwargs_base = {}
+        if voice_ref:
+            generate_kwargs_base["audio_prompt_path"] = str(voice_ref)
+
+        all_audio = []
+        # Silence gap between sentences (0.5 seconds at 24kHz)
+        silence_gap = np.zeros(int(SAMPLE_RATE_OUT * 0.5), dtype=np.float32)
+
+        loop = asyncio.get_running_loop()
+
+        for i, sentence in enumerate(merged):
+            logger.info("[Narrate] Sentence %d/%d: %s", i + 1, len(merged), sentence[:40])
+
+            generate_kwargs = {"text": sentence, **generate_kwargs_base}
+            wav = await loop.run_in_executor(
+                None, lambda gk=generate_kwargs: chatterbox_model.generate(**gk)
+            )
+
+            if isinstance(wav, torch.Tensor):
+                audio_data = wav.squeeze().detach().cpu().float().clamp(-1, 1).numpy()
+            else:
+                audio_data = np.array(wav).squeeze().clip(-1, 1)
+
+            all_audio.append(audio_data)
+
+            # Add silence between sentences (not after last one)
+            if i < len(merged) - 1:
+                all_audio.append(silence_gap)
+
+        # Concatenate all audio
+        combined = np.concatenate(all_audio)
+
+        # Slow down slightly by resampling (stretch to 110% duration)
+        import scipy.signal
+        target_len = int(len(combined) * 1.06)
+        slowed = scipy.signal.resample(combined, target_len).astype(np.float32)
+        slowed = np.clip(slowed, -1, 1)
+
+        audio_int16 = (slowed * 32767).astype(np.int16)
+        pcm_bytes = audio_int16.tobytes()
+        b64_audio = base64.b64encode(pcm_bytes).decode("ascii")
+
+        duration = len(pcm_bytes) / (SAMPLE_RATE_OUT * 2)
+        logger.info("[Narrate] Generated %.1fs audio (%d sentences)", duration, len(merged))
+
+        return {
+            "audio": b64_audio,
+            "sampleRate": SAMPLE_RATE_OUT,
+            "duration": round(duration, 1),
+        }
+
+    except Exception as e:
+        logger.error("[Narrate] Error: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+# â”€â”€ WebSocket Voice Session â”€â”€
+@app.websocket("/ws/voice")
+async def voice_session(ws: WebSocket) -> None:
+    await ws.accept()
+    session = VoiceSession()
+    logger.info("[Session] New connection")
+
+    try:
+        config_msg = await ws.receive_text()
+        config = json.loads(config_msg)
+
+        session.system_prompt = config.get("systemPrompt", "")
+        session.voice_key = normalize_voice_key(config.get("voiceKey", "british_male"))
+        tone = config.get("tone", "neutral")
+        session.emotion = EMOTION_MAP.get(tone, {"exaggeration": 0.5, "cfg_weight": 0.5})
+        first_message = config.get("firstMessage", "")
+
+        tone_priming = {
+            "nervous": "Understood. I'm feeling quite anxious about this call. I'll speak with hesitation, use lots of 'um' and 'uh', and sound unsure of myself throughout.",
+            "confused": "Understood. I'm quite confused about this whole process. I'll mix things up, ask the same things in different ways, and not understand official terms.",
+            "distressed": "Understood. I'm breaking down as I talk. My words come out in broken fragments - I start sentences and can't finish them, I trail off with '...', I repeat myself, and sometimes I have to stop and gather myself. I'll say things like 'I'm sorry, I just...' and 'I don't... I don't know what to do anymore.' Short, halting, defeated answers. I convey crying through broken speech and word choice ONLY - never sound effects, asterisks, or stage directions.",
+            "upset": "Understood. I'm emotionally distressed about this situation. I'll sound like I might cry, give short defeated answers, and need prompting to continue.",
+            "frustrated": "Understood. I'm really frustrated and impatient. I'll express annoyance, question why things take so long, and push for quick answers.",
+            "angry": "Understood. I'm furious about this situation. I'll be confrontational, use short sharp sentences, and demand to speak to someone who can actually help.",
+            "demanding": "Understood. I expect immediate action and won't accept excuses. I'll set deadlines and challenge the caseworker's authority.",
+            "calm": "Understood. I'm calm and patient. I'll be polite, cooperative, and ask sensible follow-up questions.",
+            "neutral": "Understood. I'll be natural and straightforward throughout the call.",
+        }
+
+        priming = tone_priming.get(tone, tone_priming["neutral"])
+
+        session.conversation = [
+            {"role": "user", "content": [{"text": session.system_prompt}]},
+            {"role": "assistant", "content": [{"text": priming}]},
+        ]
+
+        logger.info("[Session] Voice: %s, Tone: %s, Emotion: %s", session.voice_key, tone, session.emotion)
+        await safe_send_json(ws, {"type": "session_started"})
+        await generate_opening(ws, session, config)
+
+        # Main audio processing loop
+        while True:
+            try:
+                data = await asyncio.wait_for(ws.receive(), timeout=30.0)
+            except asyncio.TimeoutError:
+                await ws.send_json({"type": "keepalive"})
+                continue
+
+            if "text" in data:
+                msg = json.loads(data["text"])
+                msg_type = msg.get("type")
+
+                if msg_type in {"end_session", "endsession"}:
+                    # Flush any pending incomplete text
+                    logger.info("[Session] Client requested end")
+                    break
+
+                if msg_type in {"audio_chunk", "audiochunk"}:
+                    pcm_bytes = base64.b64decode(msg["audio"])
+                    await process_audio_chunk(ws, session, pcm_bytes)
+            elif "bytes" in data:
+                await process_audio_chunk(ws, session, data["bytes"])
+
+    except WebSocketDisconnect:
+        logger.info("[Session] Client disconnected")
+    except Exception as e:
+        logger.error("[Session] Error: %s", e, exc_info=True)
+    finally:
+        logger.info("[Session] Closed")
+
+
+async def safe_send_json(ws: WebSocket, payload) -> None:
+    with contextlib.suppress(Exception):
+        await ws.send_json(payload)
+
+
+async def safe_send_bytes(ws: WebSocket, data: bytes) -> None:
+    with contextlib.suppress(Exception):
+        await ws.send_bytes(data)
+
+
+def _clean(text: str) -> str:
+    return text.replace("*", "").replace("#", "").replace("- ", "")
+
+
+def _pop_sentence(buf: str, max_chars: int = MAX_CLAUSE_CHARS):
+    """Return (sentence, remainder) if a complete unit is available, else (None, buf)."""
+    m = _SENT_END.search(buf)
+    if m:
+        end = m.end()
+        return _clean(buf[:end]).strip(), buf[end:]
+    # No sentence punctuation yet but the clause is long â€” flush at a comma/space so
+    # a single run-on sentence doesn't stall first-audio.
+    if len(buf) >= max_chars:
+        cut = buf.rfind(",", 0, max_chars)
+        if cut == -1:
+            cut = buf.rfind(" ", 0, max_chars)
+        if cut > 20:
+            return _clean(buf[: cut + 1]).strip(), buf[cut + 1:]
+    return None, buf
+
+
+def _split_sentences(text: str) -> list[str]:
+    out, buf = [], text
+    while True:
+        sentence, buf = _pop_sentence(buf)
+        if sentence is None:
+            break
+        if sentence:
+            out.append(sentence)
+    tail = _clean(buf).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+# STT: numpy in, no temp file, greedy
+def transcribe(audio_bytes: bytes) -> str:
+    pcm_float = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    segments, _info = whisper_model.transcribe(
+        pcm_float,
+        language="en",
+        beam_size=1,                       # greedy: big latency win, negligible WER on conv. audio
+        condition_on_previous_text=False,  # avoid cross-chunk hallucination drift
+    )
+    return " ".join(seg.text for seg in segments).strip()
+
+import re
+
+_STAGE_PATTERNS = [
+    re.compile(r"\*[^*]*\*"),                 # *pauses*
+    re.compile(r"\([^)]*\)"),                 # (hesitates)
+    re.compile(r"\[[^\]]*\]"),                # [quieter]
+    re.compile(r"[*_~`]+"),                   # stray markdown
+]
+
+# Leading "stage direction:" or "stage direction —" before the actual speech,
+# e.g. "pauses, voice slightly steadier but still anxious Right, um, thanks"
+_LEADING_DIRECTION = re.compile(
+    r"^\s*[a-z][a-z ,'-]{0,80}?(?:\s[—–-]\s|:\s|\.\.\.\s|\s{2,})", re.IGNORECASE
+)
+
+def sanitize_for_tts(text: str) -> str:
+    for p in _STAGE_PATTERNS:
+        text = p.sub(" ", text)
+    # Drop a leading lowercase narration clause if it precedes the real line.
+    m = _LEADING_DIRECTION.match(text)
+    if m and text[m.end():m.end()+1].isupper():
+        text = text[m.end():]
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+# per-sentence TTS (autocast INSIDE the worker thread)
+async def synth_sentence(session: VoiceSession, text: str) -> bytes:
+    loop = asyncio.get_running_loop()
+
+    text = sanitize_for_tts(text)
+    if not text:
+        return b""   # was pure stage direction; skip it
+
+    def _to_bytes(wav) -> bytes:
+        if isinstance(wav, torch.Tensor):
+            audio = wav.squeeze().detach().cpu().float().clamp(-1, 1)
+        else:
+            audio = torch.tensor(wav).squeeze().float().clamp(-1, 1)
+        return (audio * 32767).to(torch.int16).numpy().tobytes()
+
+    def _run_generate(kwargs):
+        # Try mixed precision first; if the fork's generate() chokes under autocast,
+        # retry in full precision rather than failing the whole turn.
+        if DEVICE == "cuda":
+            try:
+                with torch.autocast("cuda", dtype=torch.float16):
+                    return chatterbox_model.generate(**kwargs)
+            except Exception as e:
+                logger.warning("[TTS] autocast generate failed (%s): %s", list(kwargs), e)
+        return chatterbox_model.generate(**kwargs)
+
+    def _gen() -> bytes:
+        emo = session.emotion if isinstance(session.emotion, dict) else {}
+        exaggeration = emo.get("exaggeration", 0.5)
+        cfg_weight = emo.get("cfg_weight", 0.5)
+        emo_kwargs = {"exaggeration": exaggeration, "cfg_weight": cfg_weight}
+
+        ref = VOICE_REFERENCES.get(session.voice_key)
+        path_kwargs = {"audio_prompt_path": str(ref)} if (ref and ref.exists()) else {}
+        cond = VOICE_CONDS.get(session.voice_key)
+
+        # Ordered fallbacks: cached conditionals (fork-specific, may not exist) â†’
+        # audio_prompt_path (what the original working code used) â†’ default voice.
+        attempts = []
+        if cond is not None:
+            attempts.append({"text": text, "conditionals": cond, **emo_kwargs})
+        attempts.append({"text": text, **path_kwargs, **emo_kwargs})
+        attempts.append({"text": text, **path_kwargs})   # drop emotion if the fork rejects it
+        attempts.append({"text": text})                   # last resort
+
+        last_err = None
+        for kwargs in attempts:
+            try:
+                return _to_bytes(_run_generate(kwargs))
+            except Exception as e:
+                last_err = e
+                logger.warning("[TTS] generate failed with keys %s: %s", list(kwargs), e)
+        logger.error("[TTS] ALL generate attempts failed: %s", last_err)
+        return b""
+
+    return await loop.run_in_executor(None, _gen)
+
+
+#LLM producer: converse_stream sentence queue
+async def llm_sentence_producer(session: VoiceSession, queue: "asyncio.Queue") -> None:
+    """Stream tokens from Bedrock, emit complete sentences onto the queue as soon as
+    each closes, then a None sentinel. The blocking boto3 event-stream iteration runs
+    in a worker thread; sentences are handed back thread-safely."""
+    loop = asyncio.get_running_loop()
+
+    conv = session.conversation
+    trimmed = (conv[:2] + conv[-20:]) if len(conv) > 22 else conv
+
+    def _run() -> None:
+        buf = ""
+        try:
+            resp = bedrock_client.converse_stream(
+                modelId=LLM_MODEL_ID,
+                messages=trimmed,
+                inferenceConfig={"maxTokens": 150, "temperature": 0.8},
+            )
+            for event in resp["stream"]:
+                if session.cancel_event.is_set():
+                    break
+                delta = event.get("contentBlockDelta", {}).get("delta", {}).get("text")
+                if not delta:
+                    continue
+                buf += delta
+                while True:
+                    sentence, buf = _pop_sentence(buf)
+                    if sentence is None:
+                        break
+                    if sentence:
+                        loop.call_soon_threadsafe(queue.put_nowait, sentence)
+            tail = _clean(buf).strip()
+            if tail and not session.cancel_event.is_set():
+                loop.call_soon_threadsafe(queue.put_nowait, tail)
+        except Exception as e:
+            logger.error("[LLM stream] %s", e)
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)  # sentinel
+
+    await loop.run_in_executor(None, _run)
+
+
+async def _static_text_producer(text: str, queue: "asyncio.Queue") -> None:
+    for sentence in _split_sentences(text):
+        queue.put_nowait(sentence)
+    queue.put_nowait(None)
+
+
+# shared speaking loop: consume sentences, synth, stream binary, barge-in aware â”€â”€
+async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) -> None:
+    session.ai_speaking = True
+    session.barge_frames = 0
+    await safe_send_json(ws, {"type": "speaking", "speaking": True})
+
+    parts: list[str] = []
+    first_audio_at = None
+
+    async def _speak_one(sentence: str) -> bool:
+        """Synth one sentence and stream it. Returns False if barged mid-way."""
+        nonlocal first_audio_at
+        parts.append(sentence)
+        await safe_send_json(ws, {"type": "transcript_delta", "role": "ASSISTANT", "text": sentence})
+        pcm = await synth_sentence(session, sentence)
+        if session.cancel_event.is_set():
+            return False
+        if not pcm:
+            logger.warning("[TTS] empty audio for sentence, skipping: %r", sentence[:60])
+            return True  # keep the turn going rather than streaming silence
+        if first_audio_at is None:
+            first_audio_at = time.time()
+            logger.info("[TIMING] time-to-first-audio: %.0fms", (first_audio_at - t0) * 1000)
+        for i in range(0, len(pcm), TTS_SEND_CHUNK):
+            if session.cancel_event.is_set():
+                return False
+            await safe_send_bytes(ws, pcm[i:i + TTS_SEND_CHUNK])
+        return True
+
+    try:
+        while True:
+            sentence = await queue.get()
+            if sentence is None or session.cancel_event.is_set():
+                break
+            if not await _speak_one(sentence):
+                break
+        # Producer finished with nothing usable â†’ speak the fallback if provided.
+        if not parts and fallback and not session.cancel_event.is_set():
+            await _speak_one(fallback)
+
+    except asyncio.CancelledError:
+        session.cancel_event.set()
+        raise
+    finally:
+        producer.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await producer
+
+        full = _clean(" ".join(parts)).strip()
+        if full:
+            session.conversation.append({"role": "assistant", "content": [{"text": full}]})
+            await safe_send_json(ws, {"type": "transcript", "role": "ASSISTANT", "text": full})
+
+        await safe_send_json(ws, {"type": "speaking", "speaking": False})
+        await safe_send_json(ws, {"type": "turn_end", "role": "ASSISTANT"})
+
+        session.ai_speaking = False
+        session.processing = False
+        session.barge_frames = 0
+        session.audio_buffer = bytearray()
+        session.vad_buffer = bytearray()
+        session.speech_started = False
+        session.is_speaking = False
+        session.silence_start = 0.0
+
+
+async def stream_response(ws, session, t0, fallback=None) -> None:
+    queue: asyncio.Queue = asyncio.Queue()
+    producer = asyncio.create_task(llm_sentence_producer(session, queue))
+    await _consume_and_speak(ws, session, queue, producer, t0, fallback=fallback)
+
+
+async def speak_text(ws, session, text, t0) -> None:
+    """Stream a fixed string (used for a scripted firstMessage) â€” no LLM call."""
+    queue: asyncio.Queue = asyncio.Queue()
+    producer = asyncio.create_task(_static_text_producer(text, queue))
+    await _consume_and_speak(ws, session, queue, producer, t0)
+
+
+async def trigger_barge_in(ws, session) -> None:
+    logger.info("[BargeIn] user interrupted AI mid-utterance")
+    session.cancel_event.set()
+    # Tell the client to stop playback immediately â€” don't wait for task teardown.
+    await safe_send_json(ws, {"type": "stop_audio"})
+    task = session.tts_task
+    if task and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+    session.ai_speaking = False
+    session.barge_frames = 0
+
+
+async def generate_opening(ws, session, config) -> None:
+    """Speak the caller's first turn. Runs as a background task (stored in
+    session.tts_task) so the main receive loop starts immediately and barge-in is
+    live during the greeting."""
+    session.processing = True
+    if not config.get("opensCall", True):
+        session.processing = False          # stay in pure-listen mode
+        logger.info("[Session] Caller waits — caseworker opens.")
+        return
+    session.cancel_event.clear()
+    t0 = time.time()
+
+    tone = config.get("tone", "neutral")
+    first_message = config.get("firstMessage", "")
+    caller_name = config.get("callerName", "the caller")
+    fallback = f"Hello, my name is {caller_name}. I am calling about my child maintenance case."
+
+    if first_message:
+        session.tts_task = asyncio.create_task(speak_text(ws, session, first_message, t0))
+        return
+
+    opening_prompt = TONE_OPENING.get(tone, DEFAULT_OPENING)
+    if caller_name and caller_name != "the caller":
+        opening_prompt += f" You MUST clearly state your name as part of introducing yourself — say that you are {caller_name}."
+    session.conversation.append({"role": "user", "content": [{"text": opening_prompt}]})
+    session.tts_task = asyncio.create_task(stream_response(ws, session, t0, fallback=fallback))
+
+
+# â”€â”€ orchestrator: STT, then launch the speaking task and RETURN â”€â”€
+async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: bytes) -> None:
+    """STT + filtering, then kick off the streaming speak as a background task.
+    Returns immediately so the receive loop keeps reading mic audio (enables barge-in)."""
+    if session.processing:
+        return
+    session.processing = True
+    session.cancel_event.clear()
+    t0 = time.time()
+    loop = asyncio.get_running_loop()
+
+    try:
+        user_text = await loop.run_in_executor(None, transcribe, audio_bytes)
+        logger.info("[TIMING] STT %.0fms -> %r", (time.time() - t0) * 1000, user_text[:60])
+
+        cleaned = user_text.lower().strip().rstrip(".!?,")
+        if (not user_text) or cleaned in BACKCHANNEL or cleaned in HALLUCINATIONS or len(cleaned) < 3:
+            logger.info("[STT] filtered: %r", user_text)
+            session.processing = False
+            return
+
+        await safe_send_json(ws, {"type": "transcript", "role": "USER", "text": user_text})
+        await safe_send_json(ws, {"type": "turn_end", "role": "USER"})
+        session.conversation.append({"role": "user", "content": [{"text": user_text}]})
+
+        # Speaking phase runs concurrently; stream_response resets `processing` when done.
+        session.tts_task = asyncio.create_task(stream_response(ws, session, t0))
+
+    except Exception as e:
+        logger.error("[Pipeline] %s", e, exc_info=True)
+        session.processing = False
+
+
+# audio chunk handler with barge-in detection 
+async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: bytes) -> None:
+    """VAD on incoming PCM. While listening: endpoint -> process_utterance.
+    While the AI is speaking: watch for sustained user speech -> barge-in."""
+    # STT/LLM in flight but AI not yet audible: ignore mic so the tail of the user's
+    # own utterance doesn't re-trigger capture.
+    if session.processing and not session.ai_speaking:
+        return
+
+    session.vad_buffer.extend(pcm_bytes)
+    if not session.ai_speaking:
+        session.audio_buffer.extend(pcm_bytes)
+
+    vad_chunk = 1024  # bytes = 512 samples @16k = 32ms (Silero canonical window)
+    while len(session.vad_buffer) >= vad_chunk:
+        chunk = bytes(session.vad_buffer[:vad_chunk])
+        session.vad_buffer = session.vad_buffer[vad_chunk:]
+        pcm_f = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+        try:
+            prob = vad_model(torch.from_numpy(pcm_f), SAMPLE_RATE_IN).item()
+        except Exception as e:
+            logger.warning("[VAD] %s", e)
+            continue
+        speaking_now = prob > VAD_THRESHOLD
+
+        # ---- AI is speaking: barge-in path ----
+        if session.ai_speaking:
+            if speaking_now:
+                session.barge_frames += 1
+                if session.barge_frames >= BARGE_IN_FRAMES:
+                    await trigger_barge_in(ws, session)
+                    # Begin capturing the interrupting utterance right away.
+                    session.audio_buffer = bytearray(chunk)
+                    session.speech_started = True
+                    session.is_speaking = True
+                    session.silence_start = 0.0
+                    await safe_send_json(ws, {"type": "vad", "speaking": True})
+            else:
+                session.barge_frames = 0
+            continue
+
+        # ---- listening: normal endpointing ----
+        if speaking_now:
+            session.speech_started = True
+            session.silence_start = 0.0
+            if not session.is_speaking:
+                session.is_speaking = True
+                await safe_send_json(ws, {"type": "vad", "speaking": True})
+        elif session.speech_started:
+            if session.silence_start == 0.0:
+                session.silence_start = time.time()
+            elif (time.time() - session.silence_start) * 1000 > SILENCE_DURATION_MS:
+                session.is_speaking = False
+                session.speech_started = False
+                buf = bytes(session.audio_buffer)
+                session.audio_buffer = bytearray()
+                session.silence_start = 0.0
+                await safe_send_json(ws, {"type": "vad", "speaking": False})
+                if len(buf) > MIN_AUDIO_BYTES:
+                    await process_utterance(ws, session, buf)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run(app, host="0.0.0.0", port=port)

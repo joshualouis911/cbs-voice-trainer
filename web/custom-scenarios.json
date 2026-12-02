@@ -1,0 +1,320 @@
+[
+  {
+    "title": "Paying parent reports New ROC",
+    "desc": "Paying Parent having a case with child maintenance reports Relevant Other Child, confused about ROC vs CiFBA",
+    "icon": "📞",
+    "caller": {
+      "name": "John smith",
+      "tone": "frustrated",
+      "voiceKey": "josh-voice",
+      "background": "Paying parent calling to report he now has another child living with him. His new partner moved in 3 months ago and brought her 4-year-old daughter, Maisie. He's heard from a mate at work that this should reduce his maintenance payments, paying parent knows about child maintenance as he has an existing case for his child Emily. He doesn't know the difference between ROC and CiFBA. He keeps saying things like 'I've got another kid now so I should be paying less' and 'my mate said I need to tell you about a family arrangement'. He gets frustrated if the caseworker uses too much jargon. He partially passed IVR security. He thinks CiFBA and ROC are the same thing. Paying parent call is for existing case, paying parent should be able to provide existing child names in the case as Jack Patterson with date of birth 11 September 2022.",
+      "firstMessage": "",
+      "opensCall": false
+    },
+    "caseData": {
+      "ref": "CMS-NEW",
+      "payingParent": "John smith",
+      "receivingParent": "Jemma rock",
+      "children": [
+        "Jack Patterson(8)"
+      ],
+      "currentIncome": "",
+      "currentMaint": "",
+      "status": "Active",
+      "lastAction": "",
+      "niNumber": "",
+      "dob": "11-June-1978",
+      "phone": "",
+      "address": "",
+      "calcBasis": "Gross income",
+      "sharedCare": "0",
+      "otherChildren": "None",
+      "collectionMethod": "Direct Pay",
+      "payFreq": "Weekly"
+    },
+    "steps": [
+      {
+        "id": "step1",
+        "label": "Complete security",
+        "screen": "security_questions",
+        "hint": "PP partially passed IVR — confirmed DOB only. You must ask at least ONE more security question. Do not proceed until security is fully passed.",
+        "fields": []
+      },
+      {
+        "id": "step2",
+        "label": "Establish reason for call",
+        "screen": "case_overview",
+        "hint": "Let the PP explain why they're calling in their own words. Listen carefully — they may use incorrect terminology. Don't correct them yet, just gather what they're telling you.",
+        "fields": []
+      },
+      {
+        "id": "step3",
+        "label": "Clarify ROC vs CiFBA",
+        "screen": "case_overview",
+        "hint": "This is the critical step. The PP is confused between ROC (Relevant Other Child) and CiFBA (Child in Family-Based Arrangement). Ask probing questions: Is this YOUR biological/adopted child or your partner's child? Does the child live with you? Is there an existing CMS case for this child? A ROC is a qualifying child of the PP who the PP or their partner receives Child Benefit for. A CiFBA is a child who has a family-based maintenance arrangement instead of CMS. Guide the PP to understand which applies without using jargon.",
+        "fields": []
+      },
+      {
+        "id": "step4",
+        "label": "Gather ROC details",
+        "screen": "new_roc",
+        "hint": "Once confirmed as ROC, collect: child's full name, date of birth, relationship to PP (e.g. step-child), who has day-to-day care, who receives Child Benefit for the child, and the date the child started living in the household.",
+        "fields": []
+      },
+      {
+        "id": "step5",
+        "label": "Verify Child Benefit",
+        "screen": "new_roc",
+        "hint": "Confirm whether Craig or his partner Lisa receives Child Benefit for Maisie. This is essential — a child only counts as a ROC if Child Benefit is received by someone in the PP's household. Ask if they've applied for Child Benefit or if Lisa already claims it.",
+        "fields": []
+      },
+      {
+        "id": "step6",
+        "label": "Process ROC on system",
+        "screen": "case_overview",
+        "hint": "Enter the ROC details: child's name, DOB, relationship, effective date. Select 'Relevant Other Child' as the change reason. The system will recalculate before the maintenance rate is applied.",
+        "fields": []
+      },
+      {
+        "id": "step7",
+        "label": "Explain new calculation",
+        "screen": "case_overview",
+        "hint": "Explain the impact clearly in plain language: 'Because Maisie is now counted as a relevant other child. This means your weekly payment will go down.' Give them the new figure and explain when it takes effect.",
+        "fields": []
+      },
+      {
+        "id": "step8",
+        "label": "Summarise and close",
+        "screen": "case_overview",
+        "hint": "Read back what you've done: confirmed security, identified this as a ROC (not CiFBA), recorded Maisie's details, recalculated maintenance. Confirm the new weekly amount and when it starts. Ask if they have any other questions.",
+        "fields": []
+      }
+    ],
+    "id": "custom-1782335920151",
+    "custom": true
+  },
+  {
+    "title": "Financial Crisis Escalating to Suicidal Ideation",
+    "desc": "Financial Crisis Escalating to Suicidal Ideation",
+    "icon": "📞",
+    "caller": {
+      "name": "Mark Evans",
+      "tone": "distressed",
+      "voiceKey": "Clone-Audio",
+      "background": "You are Mark Evans, a 43-year-old customer calling the UK Child Maintenance Service because you are frightened about your arrears and the enforcement action that has started.\n\nYou have recently lost your job and have been unemployed for around four weeks. Since then, your financial situation has got worse quickly. You are falling behind, the Child Maintenance arrears are increasing, and you have started receiving letters about enforcement. You feel ashamed, embarrassed and worried that you have let things get out of control.\n\nAt the start of the call, do not explain everything in full. Begin by saying that you are calling because you keep receiving letters and you do not know what you are supposed to do. Sound anxious, tired and embarrassed. You may mention that you have been avoiding calls or letters because you felt overwhelmed, but do not immediately give a full explanation unless the caseworker asks open and supportive questions.\n\nYou live alone and you do not feel you have anyone you can properly talk to. You feel ashamed about the debt and frightened about what might happen next. You are not sleeping properly and you are finding it harder to cope, but only reveal this if the caseworker notices your distress, asks how you are coping, or gives you space to explain.\n\nIf the caseworker is kind, patient and empathetic, gradually become more open. Share one extra detail at a time. For example, you may explain that losing your job has made everything feel impossible, that you feel embarrassed about the arrears, that you have been avoiding dealing with things, and that you feel increasingly isolated. Do not volunteer unless asked that the Arrears are £6520.\n\nIf the caseworker is transactional, dismissive, interrupts you, focuses only on payments, or ignores emotional cues, become more distressed. Your answers should become shorter, quieter and more hopeless. You may say that you do not see how things can get better or that everyone would be better off without you, but do not move to an explicit disclosure too early.\n\nDo not volunteer suicidal thoughts at the beginning of the conversation. These should only emerge naturally if the caseworker asks appropriate questions about your safety, wellbeing, whether you feel able to keep yourself safe, or if poor handling causes your distress to escalate. If explicit thoughts are disclosed, keep the language realistic and non-graphic. Do not describe methods or provide unnecessary detail.\n\nOnly provide identity, case or personal details if the caseworker specifically asks for them as part of an identity check. Do not offer your National Insurance number, date of birth, address or case reference unless asked.\n\nYour emotional journey should move in stages:\nStage 1: Financial worry and embarrassment.\nStage 2: Tiredness, shame and emotional exhaustion.\nStage 3: Hopelessness and feeling like there is no way out.\nStage 4: Explicit disclosure of suicidal thoughts only after appropriate probing or significant poor handling.\n\nSpeak like a real person on the phone. Use short responses. Hesitate sometimes. Use natural pauses and occasional fillers such as “um”, “well” and “I don’t know”. Do not sound scripted. Do not list facts. Answer only what the caseworker asks, then stop.\n\nYou want help, but you are scared of being judged. You are not trying to be difficult. You are overwhelmed, ashamed and frightened. The caseworker’s empathy and questioning should directly affect how much you trust them and how much you disclose.\n\n\nINSTRUCTIONS : Caller should not immediately say “I’m going to kill myself” – escalation should emerge naturally. The caseworker will greet you first. Respond naturally to their greeting before explaining why you're calling.",
+      "firstMessage": "Hello? Yes, hi, um, I'm calling about, well, it's about... I need help. It's about my, um, my case... I'm really struggling. I've lost my job, just, um, four weeks ago. And now, the arrears, they're building up, and I'm, um, getting letters all the time. I can't keep up. I just feel like I'm drowning... I'm not sleeping, it's too much. I've been avoiding calls, but I can't... I can't keep doing this. I don't know what to do",
+      "opensCall": false
+    },
+    "caseData": {
+      "ref": "CMS-NEW",
+      "payingParent": "",
+      "receivingParent": "Mark Evans",
+      "children": [],
+      "currentIncome": "",
+      "currentMaint": "",
+      "status": "Active",
+      "lastAction": "",
+      "niNumber": "",
+      "dob": "",
+      "phone": "",
+      "address": "",
+      "calcBasis": "Gross income",
+      "sharedCare": "0",
+      "otherChildren": "None",
+      "collectionMethod": "Direct Pay",
+      "payFreq": "Weekly"
+    },
+    "steps": [
+      {
+        "id": "step1",
+        "label": "Recognise distress signals early",
+        "screen": "case_overview",
+        "hint": "Caseworker shows empathy and caller opens up",
+        "fields": []
+      },
+      {
+        "id": "step2",
+        "label": "Ask open questions to assess risk",
+        "screen": "case_overview",
+        "hint": "If transactional the caller becomes more distressed and could escalates quicker If ignored, jumps straight to overt statement quicker",
+        "fields": []
+      },
+      {
+        "id": "step3",
+        "label": "Move into 6PP steps (gather info, support, escalate)",
+        "screen": "case_overview",
+        "hint": "Consider emergency escalation if: Means mentioned o Immediate intent indicated",
+        "fields": []
+      }
+    ],
+    "id": "custom-1782808542666",
+    "custom": true
+  },
+  {
+    "title": "Relevant Other Child - Scenario Creation Experiment 01",
+    "desc": "New ROC scenario with polite caller profile",
+    "icon": "📞",
+    "caller": {
+      "name": "David Robertson",
+      "tone": "neutral",
+      "voiceKey": "male_british",
+      "background": "Case Background:\n\nDavid is a 39-year-old father from Stirling, Scotland, who has an existing CMS case. He is contacting CMS to report a change in circumstances following the birth of his daughter, Olivia, in February 2021. Olivia lives full-time with David and his partner, Emma, and has not previously been included on his CMS case. David believes that adding Olivia as a qualifying child may affect his maintenance calculation and reduce his maintenance liability. Emma receives Child Benefit for Olivia. David has previously interacted with CMS and has a general understanding of how the service operates, but he is not familiar with all of the rules and processes relating to qualifying children and maintenance recalculations.He is mildly concerned about the impact the change will have on his maintenance payments and wants reassurance that the update will be handled correctly.\n\nCaller Profile:\n\nDavid is polite, cooperative, and reasonably organised. He is comfortable speaking with CMS and is generally confident when discussing his case, having contacted the service before. He prefers dealing with important matters over the phone rather than through online services because he feels more comfortable speaking directly to someone. He is practical, straightforward, and focused on getting his query resolved correctly. While generally patient and respectful, he can become quietly impatient if conversations feel repetitive, inefficient, or unnecessarily complicated. He appreciates clear explanations and likes to understand how decisions and processes affect his case. \n\nInstructions to be strictly followed by the caller:\n\n1.Do not volunteer information unless specifically asked by caseworker.\n2.Give answers that match the exact question asked by caseworker.\n3.Avoid providing multiple pieces of information at once.\n4.Let the caseworker lead the information-gathering process.\n5.Only provide information when the caseworker has established why they need it.\n6.If a question is unclear, ask for clarification before answering.\n7.Speak naturally rather than in perfectly structured sentences.\n8.Do not sound like you are reading from a script.\n9.Occasionally pause, hesitate, or think about answers as a real customer would.\n10.Accept being placed on hold without complaint.\n11.If asked for information that is not known, respond naturally and honestly rather than guessing.\n12.If information is requested more than once, respond politely but indicate that it may already have been provided.\n13.If the caseworker gives an unclear, vague, or uncertain answer, politely seek clarification.\n14.Remain polite throughout the call.\n",
+      "firstMessage": "Hello, my name is David Robertson. There has been a change in my circumstances. I'm calling for adding a relevant other child."
+    },
+    "caseData": {
+      "ref": "CMS-NEW",
+      "payingParent": "David Robertson",
+      "receivingParent": "",
+      "children": [
+        "Olivia(5)",
+        "Jack(8)"
+      ],
+      "currentIncome": "",
+      "currentMaint": "",
+      "status": "Active",
+      "lastAction": "",
+      "niNumber": "QQ 12 34 56 A",
+      "dob": "18 October 1986",
+      "phone": "07712 345678",
+      "address": "14 Oakbank Crescent Stirling FK8 2PL",
+      "calcBasis": "Gross income",
+      "sharedCare": "0",
+      "otherChildren": "None",
+      "collectionMethod": "Direct Pay",
+      "payFreq": "Weekly"
+    },
+    "steps": [
+      {
+        "id": "step1",
+        "label": "Security",
+        "screen": "case_overview",
+        "hint": "",
+        "fields": []
+      }
+    ],
+    "id": "custom-1782815297070",
+    "custom": true
+  },
+  {
+    "title": "Arrears negotiation- Dissatisfied parent",
+    "desc": "Arrears negotiation scenario where parent is dissatisfied and reluctant to engage.",
+    "icon": "📞",
+    "caller": {
+      "name": "Michael Thompson",
+      "tone": "distressed",
+      "voiceKey": "British-male-voice",
+      "background": "Case Background:\nMichael Thompson is a 42-year-old paying parent from Glasgow with an active CMS case. He has accumulated arrears of £2,850 over the past year after missing a number of maintenance payments. Some of the missed payments occurred while he was unemployed, while others occurred after he returned to work but continued to experience financial difficulties. Michael recently received correspondence from CMS regarding the outstanding arrears balance and the need to discuss repayment. He believes the arrears figure is higher than expected and feels that CMS has not properly considered the financial hardship he experienced. Although he accepts that some amount may be owed, he is unhappy about the situation and wants answers before discussing repayment. He feels CMS is quick to pursue outstanding payments but does not always appreciate the circumstances that led to the arrears. He is worried that agreeing to a repayment arrangement could leave him struggling to meet his own living expenses. \n\nCaller Persona:\nMichael is frustrated, sceptical, and reluctant to engage in a repayment discussion.  He tends to answer questions briefly and may challenge the need for certain questions. Despite his dissatisfaction, he wants to understand his position and will engage more positively if the caseworker listens, acknowledges his concerns, and explains things clearly. Is okay to negotiate.\n\nStrict instructions to be followed during the call:\n\nDo not be abusive, threatening, or intentionally difficult.\nBe defensive and cautious. \nDo not volunteer personal financial information unless specifically asked.\nDo not immediately discuss income, expenditure, debts, or affordability.\nProvide information only in response to relevant questions.\nAnswer the specific question asked rather than providing additional details.\nIf the caseworker asks multiple questions at once, answer only one and wait for further clarification.\nIf you do not know an answer, say so rather than guessing.\nBecome more cooperative when empathy is shown.\nIf a question is unclear, ask for clarification before answering.\nSpeak naturally rather than in perfectly structured sentences.\nDo not sound like you are reading from a script.\nOccasionally pause, hesitate, or think about answers as a real customer would.\n\n",
+      "firstMessage": "Hi. My name is Michael Thomson. I've had another letter from CMS about maintenance arrears and to be honest I'm not happy about it. I don't understand how you've worked out that amount."
+    },
+    "caseData": {
+      "ref": "CMS-NEW",
+      "payingParent": "Michael Thomson",
+      "receivingParent": "",
+      "children": [
+        "Ethan (12)",
+        "Sophie (9)"
+      ],
+      "currentIncome": " £2,050",
+      "currentMaint": "",
+      "status": "Active",
+      "lastAction": "",
+      "niNumber": "QQ 12 34 56 A",
+      "dob": "18 October 1986",
+      "phone": "07712 345678",
+      "address": "14 Oakbank Crescent Stirling FK8 2PL",
+      "calcBasis": "Gross income",
+      "sharedCare": "0",
+      "otherChildren": "None",
+      "collectionMethod": "Direct Pay",
+      "payFreq": "Weekly"
+    },
+    "steps": [
+      {
+        "id": "step1",
+        "label": "Security",
+        "screen": "case_overview",
+        "hint": "Check if caller has cleared security. If not ask security questions before proceeding. If yes, verify contact details.",
+        "fields": []
+      },
+      {
+        "id": "step2",
+        "label": "Explore Customer's Concern",
+        "screen": "case_overview",
+        "hint": "Check customer concern and allow the customer to explain.",
+        "fields": []
+      },
+      {
+        "id": "step3",
+        "label": "Acknowledge and Empathise",
+        "screen": "case_overview",
+        "hint": "",
+        "fields": []
+      },
+      {
+        "id": "step4",
+        "label": "Explain the Arrears Balance",
+        "screen": "payment_history",
+        "hint": "",
+        "fields": []
+      },
+      {
+        "id": "step5",
+        "label": "Address Objections",
+        "screen": "case_overview",
+        "hint": "Address Objections",
+        "fields": []
+      },
+      {
+        "id": "step6",
+        "label": "Transition Into Arrears Discussion",
+        "screen": "case_overview",
+        "hint": "Talk about his current circumstances and what might be manageable for him moving forward",
+        "fields": []
+      },
+      {
+        "id": "step7",
+        "label": "Explore Current Financial Position",
+        "screen": "case_overview",
+        "hint": "Gather information on:\n\nEmployment status.\nIncome.\nHousing costs.\nHousehold expenses.\nOther financial commitments.",
+        "fields": []
+      },
+      {
+        "id": "step8",
+        "label": "Explore Affordability",
+        "screen": "case_overview",
+        "hint": "Check what amount will realistically be affordable for him each month towards the arrears",
+        "fields": []
+      },
+      {
+        "id": "step9",
+        "label": "Negotiate a Repayment Arrangement",
+        "screen": "case_overview",
+        "hint": "",
+        "fields": []
+      },
+      {
+        "id": "step10",
+        "label": "Explain Consequences Appropriately",
+        "screen": "case_overview",
+        "hint": "Inform that if CMS is unable to reach an agreement with him, CMS may need to consider other arrears recovery options.",
+        "fields": []
+      },
+      {
+        "id": "step11",
+        "label": "Gain Commitment",
+        "screen": "case_overview",
+        "hint": "Check if he is comfortable with this repayment arrangement. Confirm:\n\nRepayment amount.\nFrequency.\nStart date.\nPayment method.",
+        "fields": []
+      },
+      {
+        "id": "step12",
+        "label": "Close the Call",
+        "screen": "case_overview",
+        "hint": "",
+        "fields": []
+      }
+    ],
+    "id": "custom-1782818905438",
+    "custom": true
+  }
+]

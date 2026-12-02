@@ -1,0 +1,76 @@
+# CMS Voice Training — Full Stack (Open Source Voice)
+# Run: docker compose up -d
+# Requires: NVIDIA Container Toolkit for GPU access
+
+version: '3.8'
+
+services:
+  # Node.js app server (REST APIs + WS proxy)
+  app-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    container_name: cms-voice-app
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - AWS_REGION=us-east-1
+      - GPU_SERVER_URL=ws://gpu-server:8000/ws/voice
+      - GPU_HEALTH_URL=http://gpu-server:8000/health
+      # AWS credentials via instance role or env vars:
+      # - AWS_ACCESS_KEY_ID=xxx
+      # - AWS_SECRET_ACCESS_KEY=xxx
+    volumes:
+      - app-data:/app/data
+    depends_on:
+      gpu-server:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - voice-net
+
+  # GPU voice server (Whisper + Chatterbox + VAD)
+  gpu-server:
+    build:
+      context: ./gpu-voice-server
+      dockerfile: Dockerfile
+    container_name: cms-voice-gpu
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - WHISPER_MODEL=large-v3
+      - AWS_REGION=us-east-1
+      - LLM_MODEL_ID=us.anthropic.claude-sonnet-4-6-20250514-v1:0
+      - VOICES_DIR=/app/voices
+      # AWS credentials via instance role or env vars:
+      # - AWS_ACCESS_KEY_ID=xxx
+      # - AWS_SECRET_ACCESS_KEY=xxx
+    volumes:
+      - ./gpu-voice-server/voices:/app/voices
+      - model-cache:/root/.cache  # Cache model weights
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s  # Models take 1-2 min to load
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - voice-net
+
+volumes:
+  app-data:
+  model-cache:
+
+networks:
+  voice-net:
+    driver: bridge
