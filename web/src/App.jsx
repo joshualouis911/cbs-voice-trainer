@@ -227,6 +227,7 @@ RULES:
         tone: promptData.callerTone || 'neutral',
         firstMessage: promptData.firstMessage || '',
         opensCall: promptData.opensCall !== false,
+        ttsEngine: promptData.ttsEngine || 'chatterbox',
       }));
     };
 
@@ -361,6 +362,10 @@ export default function CMSVoiceTraining() {
   const voice = useOpenSourceVoice();
 
   const [narrationPlaying, setNarrationPlaying] = useState(false);
+  const [ttsEngine, setTtsEngine] = useState(() => { try { return localStorage.getItem('ttsEngine') || 'chatterbox'; } catch { return 'chatterbox'; } });
+  const [cosyReady, setCosyReady] = useState(false);
+  useEffect(() => { fetch('/api/voice-health').then(r => r.json()).then(d => setCosyReady(!!(d.tts_engines && d.tts_engines.cosyvoice))).catch(() => {}); }, []);
+  const chooseEngine = (e) => { setTtsEngine(e); try { localStorage.setItem('ttsEngine', e); } catch {} };
   const narrationCtxRef = useRef(null);
   const narrationSourcesRef = useRef([]);
   const narrationNextRef = useRef(0);
@@ -414,7 +419,7 @@ export default function CMSVoiceTraining() {
       const res = await fetch('/api/narrate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male' }),
+        body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: (() => { try { return localStorage.getItem('ttsEngine') || 'chatterbox'; } catch { return 'chatterbox'; } })() }),
         signal: controller.signal,
       });
       if (!res.ok || !res.body) throw new Error('narrate ' + res.status);
@@ -565,6 +570,7 @@ export default function CMSVoiceTraining() {
     firstMessage: sc.caller.firstMessage || buildFirstMessage(sc),
     voiceKey: sc.caller.voiceKey || 'male_british',
     opensCall: sc.caller.opensCall !== false,
+    ttsEngine,
   });
 
   const buildFirstMessage = (sc) => {
@@ -708,6 +714,14 @@ export default function CMSVoiceTraining() {
           <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
             <Badge ok={voice.ready} label={voice.ready ? "AI Ready" : "Not configured"} />
             <Badge ok={voice.supported} label={voice.supported ? "Mic available" : "Needs HTTPS"} />
+          </div>
+          <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 8 }}>
+            <label htmlFor="ttsEngine" style={{ fontSize: 12, color: "#5e6d7a" }}>Caller voice engine</label>
+            <select id="ttsEngine" value={ttsEngine} onChange={e => chooseEngine(e.target.value)}
+              style={{ background: "#11161c", color: "#e8ecf0", border: "1px solid #24303b", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}>
+              <option value="chatterbox">Chatterbox-Turbo</option>
+              <option value="cosyvoice" disabled={!cosyReady}>CosyVoice 3{cosyReady ? "" : " (offline)"}</option>
+            </select>
           </div>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>

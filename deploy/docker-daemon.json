@@ -1,0 +1,9 @@
+{
+    "data-root": "/data/docker-live",
+    "runtimes": {
+        "nvidia": {
+            "path": "nvidia-container-runtime",
+            "runtimeArgs": []
+        }
+    }
+}

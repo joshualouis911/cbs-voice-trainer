@@ -174,6 +174,8 @@ class VoiceSession:
     system_prompt: str = ""
     voice_key: str = "british_male"
     emotion: dict = field(default_factory=lambda: {"exaggeration": 0.5, "cfg_weight": 0.5})
+    tone: str = "neutral"
+    tts_engine: str = "chatterbox"
     conversation: list[dict[str, Any]] = field(default_factory=list)
     audio_buffer: bytearray = field(default_factory=bytearray)
     vad_buffer: bytearray = field(default_factory=bytearray)
@@ -257,6 +259,8 @@ async def health() -> dict[str, Any]:
             "tts": "chatterbox-turbo",
             "vad": "silero-vad",
         },
+        "tts_engines": available_engines(),
+        "default_tts_engine": DEFAULT_TTS_ENGINE,
         "voices": list(VOICE_REFERENCES.keys()),
     }
 
@@ -314,6 +318,8 @@ async def get_config() -> dict[str, Any]:
         "whisperModel": WHISPER_MODEL,
         "voices": list(VOICE_REFERENCES.keys()),
         "emotionMap": EMOTION_MAP,
+        "ttsEngines": available_engines(),
+        "defaultTtsEngine": DEFAULT_TTS_ENGINE,
     }
 
 
@@ -348,6 +354,7 @@ async def narrate(request: dict):
     """Generate speech for evaluation feedback narration with natural pacing."""
     text = request.get("text", "")
     voice_key = normalize_voice_key(request.get("voiceKey", "british_male"))
+    engine = normalize_engine(request.get("ttsEngine"))
 
     if not text:
         raise HTTPException(status_code=400, detail="No text provided")
@@ -389,10 +396,18 @@ async def narrate(request: dict):
         for i, sentence in enumerate(merged):
             logger.info("[Narrate] Sentence %d/%d: %s", i + 1, len(merged), sentence[:40])
 
-            generate_kwargs = {"text": sentence, **generate_kwargs_base}
-            wav = await loop.run_in_executor(
-                None, lambda gk=generate_kwargs: chatterbox_model.generate(**gk)
-            )
+            wav = None
+            if engine == "cosyvoice":
+                try:
+                    pcm = await loop.run_in_executor(None, cosyvoice_synth, sentence, voice_key, "calm")
+                    wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                except Exception as e:
+                    logger.warning("[Narrate] CosyVoice failed, using Chatterbox: %s", e)
+            if wav is None:
+                generate_kwargs = {"text": sentence, **generate_kwargs_base}
+                wav = await loop.run_in_executor(
+                    None, lambda gk=generate_kwargs: chatterbox_model.generate(**gk)
+                )
 
             if isinstance(wav, torch.Tensor):
                 audio_data = wav.squeeze().detach().cpu().float().clamp(-1, 1).numpy()
@@ -446,6 +461,8 @@ async def voice_session(ws: WebSocket) -> None:
         session.voice_key = normalize_voice_key(config.get("voiceKey", "british_male"))
         tone = config.get("tone", "neutral")
         session.emotion = EMOTION_MAP.get(tone, {"exaggeration": 0.5, "cfg_weight": 0.5})
+        session.tone = tone
+        session.tts_engine = normalize_engine(config.get("ttsEngine"))
         first_message = config.get("firstMessage", "")
 
         tone_priming = {
@@ -467,7 +484,7 @@ async def voice_session(ws: WebSocket) -> None:
             {"role": "assistant", "content": [{"text": priming}]},
         ]
 
-        logger.info("[Session] Voice: %s, Tone: %s, Emotion: %s", session.voice_key, tone, session.emotion)
+        logger.info("[Session] Voice: %s, Tone: %s, Emotion: %s, TTS: %s", session.voice_key, tone, session.emotion, session.tts_engine)
         await safe_send_json(ws, {"type": "session_started"})
         await generate_opening(ws, session, config)
 
@@ -582,6 +599,51 @@ def sanitize_for_tts(text: str) -> str:
         text = text[m.end():]
     return re.sub(r"\s{2,}", " ", text).strip()
 
+# ── TTS engine selection (Chatterbox in-process, CosyVoice 3 via sidecar) ──
+import urllib.request as _urlreq
+
+COSYVOICE_URL = os.getenv("COSYVOICE_URL", "").rstrip("/")
+DEFAULT_TTS_ENGINE = os.getenv("DEFAULT_TTS_ENGINE", "chatterbox")
+_cosy_ok = {"t": 0.0, "ok": False}
+
+
+def cosyvoice_available() -> bool:
+    if not COSYVOICE_URL:
+        return False
+    now = time.time()
+    if now - _cosy_ok["t"] > 15:
+        try:
+            with _urlreq.urlopen(COSYVOICE_URL + "/health", timeout=2) as r:
+                _cosy_ok["ok"] = json.loads(r.read()).get("status") == "ok"
+        except Exception:
+            _cosy_ok["ok"] = False
+        _cosy_ok["t"] = now
+    return _cosy_ok["ok"]
+
+
+def available_engines() -> dict:
+    return {"chatterbox": chatterbox_model is not None, "cosyvoice": cosyvoice_available()}
+
+
+def normalize_engine(engine) -> str:
+    e = (engine or DEFAULT_TTS_ENGINE or "chatterbox").lower()
+    if e == "cosyvoice" and not cosyvoice_available():
+        logger.warning("[TTS] CosyVoice requested but unavailable - using Chatterbox")
+        return "chatterbox"
+    return e if e in ("chatterbox", "cosyvoice") else "chatterbox"
+
+
+def cosyvoice_synth(text: str, voice_key: str, tone: str) -> bytes:
+    # Blocking call to the sidecar; returns int16 PCM at SAMPLE_RATE_OUT.
+    body = json.dumps({"text": text, "voiceKey": voice_key, "tone": tone}).encode()
+    req = _urlreq.Request(COSYVOICE_URL + "/tts", data=body, headers={"Content-Type": "application/json"})
+    with _urlreq.urlopen(req, timeout=30) as r:
+        sr = int(r.headers.get("X-Sample-Rate", SAMPLE_RATE_OUT))
+        if sr != SAMPLE_RATE_OUT:
+            raise RuntimeError(f"CosyVoice sample rate {sr} != {SAMPLE_RATE_OUT}")
+        return r.read()
+
+
 # per-sentence TTS (autocast INSIDE the worker thread)
 async def synth_sentence(session: VoiceSession, text: str) -> bytes:
     loop = asyncio.get_running_loop()
@@ -609,6 +671,13 @@ async def synth_sentence(session: VoiceSession, text: str) -> bytes:
         return chatterbox_model.generate(**kwargs)
 
     def _gen() -> bytes:
+        if session.tts_engine == "cosyvoice":
+            try:
+                pcm = cosyvoice_synth(text, session.voice_key, session.tone)
+                if pcm:
+                    return pcm
+            except Exception as e:
+                logger.warning("[TTS] CosyVoice failed, falling back to Chatterbox: %s", e)
         emo = session.emotion if isinstance(session.emotion, dict) else {}
         exaggeration = emo.get("exaggeration", 0.5)
         cfg_weight = emo.get("cfg_weight", 0.5)
