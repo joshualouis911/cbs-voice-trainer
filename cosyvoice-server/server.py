@@ -40,6 +40,7 @@ OUT_SR = int(os.getenv("OUT_SAMPLE_RATE", "24000"))
 PROMPT_MAX_S = float(os.getenv("PROMPT_MAX_S", "12"))
 PROMPT_MIN_S = float(os.getenv("PROMPT_MIN_S", "6"))
 SPEED = float(os.getenv("COSY_SPEED", "1.0"))
+PROMPT_CACHE = os.getenv("COSY_PROMPT_CACHE", "1") == "1"   # reuse prompt features per voice+tone
 SYSTEM = "You are a helpful assistant."
 END = "<|endofprompt|>"
 
@@ -151,6 +152,7 @@ def refresh_voices() -> dict:
             log.warning("[voice] skip %s: %s", f.name, e)
     voices.clear()
     voices.update(found)
+    _prompt_cache.clear()
     return {k: {"spk_cached": v["spk"], "transcript": v["text"][:80]} for k, v in voices.items()}
 
 
@@ -160,18 +162,54 @@ def _collect(gen) -> torch.Tensor:
     return torch.cat(parts, dim=1) if parts else torch.zeros(1, 0)
 
 
+_prompt_cache: dict[tuple, dict] = {}   # (voice, instruct) -> frontend prompt features
+
+
+def _prompt_inputs(v: dict, voice_key: str, instruct: str | None) -> dict:
+    """Prompt features (speech tokens, mel, speaker embedding, prompt text tokens) for a
+    voice + tone, computed once. inference_instruct2 recomputes these from the wav on
+    every call, which cost ~1.3 s per sentence. Call with gen_lock held."""
+    key = (voice_key, instruct or "")
+    cached = _prompt_cache.get(key)
+    if cached is None:
+        fe = model.frontend
+        if instruct:
+            inp = fe.frontend_instruct2("x", f"{SYSTEM} {instruct}{END}", v["wav"], model_sr, "")
+        else:
+            inp = fe.frontend_zero_shot("x", f"{SYSTEM}{END}{v['text']}", v["wav"], model_sr, "")
+        inp.pop("text", None)
+        inp.pop("text_len", None)
+        cached = _prompt_cache[key] = inp
+    return cached
+
+
+def _run_cached(text: str, base: dict):
+    """Same loop as CosyVoice's inference_* methods, reusing cached prompt features."""
+    fe = model.frontend
+    for seg in fe.text_normalize(text, split=True, text_frontend=True):
+        tok, tok_len = fe._extract_text_token(seg)
+        yield from model.model.tts(**base, text=tok, text_len=tok_len, stream=False, speed=SPEED)
+
+
+def _resolve_voice(voice_key: str | None):
+    for k in (voice_key or "", "british_male"):
+        if k in voices:
+            return k, voices[k]
+    if voices:
+        k = next(iter(voices))
+        return k, voices[k]
+    raise HTTPException(503, "no voice prompts available")
+
+
 def synthesize(text: str, voice_key: str | None, tone: str | None) -> np.ndarray:
-    v = voices.get(voice_key or "") or voices.get("british_male") or next(iter(voices.values()), None)
-    if v is None:
-        raise HTTPException(503, "no voice prompts available")
+    key, v = _resolve_voice(voice_key)
     instruct = TONE_INSTRUCT.get((tone or "neutral").lower())
     with gen_lock, torch.inference_mode():
-        if instruct:
+        if PROMPT_CACHE:
+            speech = _collect(_run_cached(text, _prompt_inputs(v, key, instruct)))
+        elif instruct:
             speech = _collect(model.inference_instruct2(
                 text, f"{SYSTEM} {instruct}{END}", v["wav"], stream=False, speed=SPEED))
-        elif v.get("spk"):
-            speech = _collect(model.inference_zero_shot(
-                text, "", "", zero_shot_spk_id=voice_key, stream=False, speed=SPEED))
         else:
             speech = _collect(model.inference_zero_shot(
                 text, f"{SYSTEM}{END}{v['text']}", v["wav"], stream=False, speed=SPEED))
@@ -189,6 +227,23 @@ def _startup() -> None:
         synthesize("Hello, thanks for picking up.", next(iter(voices), None), "neutral")
     except Exception as e:
         log.warning("warm-up failed: %s", e)
+    if PROMPT_CACHE:
+        threading.Thread(target=_warm_prompt_cache, daemon=True).start()
+
+
+def _warm_prompt_cache() -> None:
+    """Fill the prompt cache for every voice x tone in the background, one at a time,
+    so live requests only ever wait for one entry."""
+    t, n = time.time(), 0
+    for key, v in list(voices.items()):
+        for instruct in dict.fromkeys(TONE_INSTRUCT.values()):
+            try:
+                with gen_lock, torch.inference_mode():
+                    _prompt_inputs(v, key, instruct)
+                n += 1
+            except Exception as e:
+                log.warning("[cache] %s/%s failed: %s", key, (instruct or "neutral")[:20], e)
+    log.info("[cache] prompt features ready: %d voice/tone pairs in %.1fs", n, time.time() - t)
 
 
 @app.get("/health")
@@ -201,6 +256,7 @@ def health() -> dict:
         "vram_allocated_gb": round(torch.cuda.memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0,
         "voices": sorted(voices),
         "tones": sorted(TONE_INSTRUCT),
+        "prompt_cache": len(_prompt_cache) if PROMPT_CACHE else "off",
     }
 
 

@@ -48,6 +48,11 @@ MAX_CLAUSE_CHARS = 180             # force a flush on long run-ons lacking sente
 # long one is generated. Merge short pieces into the next and split long ones at a comma.
 TTS_MIN_CHUNK_CHARS = int(os.getenv("TTS_MIN_CHUNK_CHARS", "30"))   # 0 disables merging
 TTS_MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "110"))
+TTS_FIRST_CHUNK_CHARS = int(os.getenv("TTS_FIRST_CHUNK_CHARS", "60"))  # start speaking sooner
+# Each chunk may be at most this many times longer than the one before it, so it is
+# ready before that one finishes playing (roughly 1 / real-time factor per engine).
+TTS_RAMP = {"chatterbox": float(os.getenv("TTS_RAMP_CHATTERBOX", "2.0")),
+            "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "1.35"))}
 TTS_LOOKAHEAD_S = float(os.getenv("TTS_LOOKAHEAD_S", "1.5"))         # max wait for the next piece
 
 # Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
@@ -547,12 +552,24 @@ async def voice_session(ws: WebSocket) -> None:
                     await process_audio_chunk(ws, session, pcm_bytes)
             elif "bytes" in data:
                 await process_audio_chunk(ws, session, data["bytes"])
+            elif data.get("type") == "websocket.disconnect":
+                logger.info("[Session] Client disconnected")
+                break
 
     except WebSocketDisconnect:
         logger.info("[Session] Client disconnected")
     except Exception as e:
         logger.error("[Session] Error: %s", e, exc_info=True)
     finally:
+        # Stop any reply still being generated: nobody will hear it, and it would hold
+        # the GPU while the feedback narration for this call is being made.
+        session.cancel_event.set()
+        task = session.tts_task
+        if task and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+            logger.info("[Session] stopped in-progress reply")
         logger.info("[Session] Closed")
 
 
@@ -871,7 +888,16 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
             if sentence is None or session.cancel_event.is_set():
                 break
             barged = False
-            for piece in _split_long(sentence):
+            rest = sentence
+            while rest:
+                if not parts:
+                    cap = TTS_FIRST_CHUNK_CHARS
+                else:
+                    ramp = TTS_RAMP.get(session.tts_engine, 2.0)
+                    cap = max(TTS_FIRST_CHUNK_CHARS, int(len(parts[-1]) * ramp))
+                cap = min(cap, TTS_MAX_CHUNK_CHARS) if TTS_MAX_CHUNK_CHARS > 0 else cap
+                pieces = _split_long(rest, cap)
+                piece, rest = pieces[0], " ".join(pieces[1:])
                 if session.cancel_event.is_set() or not await _speak_one(piece):
                     barged = True
                     break
