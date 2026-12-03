@@ -41,6 +41,11 @@ PROMPT_MAX_S = float(os.getenv("PROMPT_MAX_S", "12"))
 PROMPT_MIN_S = float(os.getenv("PROMPT_MIN_S", "6"))
 SPEED = float(os.getenv("COSY_SPEED", "1.0"))
 PROMPT_CACHE = os.getenv("COSY_PROMPT_CACHE", "1") == "1"   # reuse prompt features per voice+tone
+# Streaming: speech tokens (25 per second of audio) to collect before the first audio chunk;
+# later chunks double up to STREAM_MAX_HOP. Upstream grows token_hop_len on the model object
+# and never resets it, so after one request every first chunk waited ~4 s - reset per request.
+STREAM_FIRST_HOP = int(os.getenv("COSY_STREAM_FIRST_HOP", "15"))
+STREAM_MAX_HOP = int(os.getenv("COSY_STREAM_MAX_HOP", "100"))
 SYSTEM = "You are a helpful assistant."
 END = "<|endofprompt|>"
 
@@ -273,8 +278,10 @@ def tts_stream(req: TTSRequest):
     instruct = TONE_INSTRUCT.get((req.tone or "neutral").lower())
 
     def gen():
-        t, first, n = time.time(), None, 0
+        t, first, n, chunks = time.time(), None, 0, 0
         with gen_lock, torch.inference_mode():
+            model.model.token_hop_len = STREAM_FIRST_HOP
+            model.model.token_max_hop_len = STREAM_MAX_HOP
             base = _prompt_inputs(v, key, instruct)
             fe = model.frontend
             for seg in fe.text_normalize(text, split=True, text_frontend=True):
@@ -287,9 +294,10 @@ def tts_stream(req: TTSRequest):
                     if first is None:
                         first = time.time() - t
                     n += len(b)
+                    chunks += 1
                     yield b
-        log.info("[tts-stream] %d chars voice=%s tone=%s -> %.2fs audio, first chunk %.0f ms, total %.0f ms",
-                 len(text), key, req.tone, n / 2 / OUT_SR, (first or 0) * 1000, (time.time() - t) * 1000)
+        log.info("[tts-stream] %d chars voice=%s tone=%s -> %.2fs audio in %d chunks, first chunk %.0f ms, total %.0f ms",
+                 len(text), key, req.tone, n / 2 / OUT_SR, chunks, (first or 0) * 1000, (time.time() - t) * 1000)
 
     return StreamingResponse(gen(), media_type="application/octet-stream", headers={"X-Sample-Rate": str(OUT_SR)})
 
