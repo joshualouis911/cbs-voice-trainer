@@ -52,6 +52,11 @@ TTS_LOOKAHEAD_S = float(os.getenv("TTS_LOOKAHEAD_S", "1.5"))         # max wait 
 
 # Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
 VOICE_CONDS: dict = {}
+DEFAULT_CONDS = None   # Chatterbox built-in voice, captured before any voice is prepared
+import threading
+CHATTERBOX_LOCK = threading.Lock()   # model.conds is shared state: set + generate atomically
+CHATTERBOX_AUTOCAST = os.getenv("CHATTERBOX_AUTOCAST", "0") == "1"   # fp16 measured slower (RTF .52 vs .38)
+CUDNN_BENCHMARK = os.getenv("CUDNN_BENCHMARK", "0") == "1"           # variable-length inputs re-tune every call
 
 # STT filters
 BACKCHANNEL = {
@@ -135,19 +140,46 @@ def prepare_voice_conditionals() -> None:
     the first real turn still isn't cold."""
     if chatterbox_model is None:
         return
+    global DEFAULT_CONDS
+    DEFAULT_CONDS = getattr(chatterbox_model, "conds", None)
     prep = getattr(chatterbox_model, "prepare_conditionals", None)
     for key, path in VOICE_REFERENCES.items():
         if not path.exists():
             continue
         try:
             if callable(prep):
-                VOICE_CONDS[key] = prep(str(path))
-                logger.info("[Voices] cached conditionals: %s", key)
+                ret = prep(str(path))
+                cond = ret if ret is not None else getattr(chatterbox_model, "conds", None)
+                if cond is not None:
+                    VOICE_CONDS[key] = cond
+                    logger.info("[Voices] cached conditionals: %s", key)
+                else:
+                    logger.warning("[Voices] no conditionals for %s; will use audio_prompt_path", key)
             else:
                 _ = chatterbox_model.generate(text="warm up", audio_prompt_path=str(path))
                 logger.info("[Voices] warmed voice path: %s", key)
         except Exception as e:
             logger.warning("[Voices] conditionals prep failed for %s: %s", key, e)
+
+
+def chatterbox_generate(text: str, voice_key: str | None = None):
+    """Generate with the voice's cached conditionals (no reference re-encode).
+    Falls back to audio_prompt_path for voices without cached conds. Turbo ignores
+    exaggeration/cfg_weight, so they are not passed."""
+    cond = VOICE_CONDS.get(voice_key) if voice_key else None
+    ref = VOICE_REFERENCES.get(voice_key) if voice_key else None
+    kwargs = {"text": text}
+    with CHATTERBOX_LOCK:
+        if cond is not None:
+            chatterbox_model.conds = cond
+        elif ref is not None and ref.exists():
+            kwargs["audio_prompt_path"] = str(ref)
+        elif DEFAULT_CONDS is not None:
+            chatterbox_model.conds = DEFAULT_CONDS
+        if DEVICE == "cuda" and CHATTERBOX_AUTOCAST:
+            with torch.autocast("cuda", dtype=torch.float16):
+                return chatterbox_model.generate(**kwargs)
+        return chatterbox_model.generate(**kwargs)
 
 
 def _voice_kwargs(session) -> dict:
@@ -220,9 +252,10 @@ def load_models() -> None:
     # Optimise for faster inference
     if DEVICE == "cuda":
         try:
-            torch.backends.cudnn.benchmark = True
-            torch.set_float32_matmul_precision('medium')
-            logger.info("CUDA optimisations enabled.")
+            torch.backends.cudnn.benchmark = CUDNN_BENCHMARK
+            if CUDNN_BENCHMARK:
+                torch.set_float32_matmul_precision('medium')
+            logger.info("CUDA flags: cudnn.benchmark=%s autocast=%s", CUDNN_BENCHMARK, CHATTERBOX_AUTOCAST)
         except Exception as e:
             logger.warning("CUDA optimisation failed: %s", e)
     logger.info("Chatterbox-Turbo loaded.")
@@ -409,9 +442,8 @@ async def narrate(request: dict):
                 except Exception as e:
                     logger.warning("[Narrate] CosyVoice failed, using Chatterbox: %s", e)
             if wav is None:
-                generate_kwargs = {"text": sentence, **generate_kwargs_base}
                 wav = await loop.run_in_executor(
-                    None, lambda gk=generate_kwargs: chatterbox_model.generate(**gk)
+                    None, lambda s=sentence: chatterbox_generate(s, voice_key if voice_ref else None)
                 )
 
             if isinstance(wav, torch.Tensor):
@@ -702,31 +734,13 @@ async def synth_sentence(session: VoiceSession, text: str) -> bytes:
                     return pcm
             except Exception as e:
                 logger.warning("[TTS] CosyVoice failed, falling back to Chatterbox: %s", e)
-        emo = session.emotion if isinstance(session.emotion, dict) else {}
-        exaggeration = emo.get("exaggeration", 0.5)
-        cfg_weight = emo.get("cfg_weight", 0.5)
-        emo_kwargs = {"exaggeration": exaggeration, "cfg_weight": cfg_weight}
-
-        ref = VOICE_REFERENCES.get(session.voice_key)
-        path_kwargs = {"audio_prompt_path": str(ref)} if (ref and ref.exists()) else {}
-        cond = VOICE_CONDS.get(session.voice_key)
-
-        # Ordered fallbacks: cached conditionals (fork-specific, may not exist) â†’
-        # audio_prompt_path (what the original working code used) â†’ default voice.
-        attempts = []
-        if cond is not None:
-            attempts.append({"text": text, "conditionals": cond, **emo_kwargs})
-        attempts.append({"text": text, **path_kwargs, **emo_kwargs})
-        attempts.append({"text": text, **path_kwargs})   # drop emotion if the fork rejects it
-        attempts.append({"text": text})                   # last resort
-
         last_err = None
-        for kwargs in attempts:
+        for vk in (session.voice_key, None):   # session voice, then built-in voice
             try:
-                return _to_bytes(_run_generate(kwargs))
+                return _to_bytes(chatterbox_generate(text, vk))
             except Exception as e:
                 last_err = e
-                logger.warning("[TTS] generate failed with keys %s: %s", list(kwargs), e)
+                logger.warning("[TTS] chatterbox generate failed (voice %s): %s", vk, e)
         logger.error("[TTS] ALL generate attempts failed: %s", last_err)
         return b""
 
