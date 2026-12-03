@@ -44,7 +44,7 @@ PROMPT_CACHE = os.getenv("COSY_PROMPT_CACHE", "1") == "1"   # reuse prompt featu
 # Streaming: speech tokens (25 per second of audio) to collect before the first audio chunk;
 # later chunks double up to STREAM_MAX_HOP. Upstream grows token_hop_len on the model object
 # and never resets it, so after one request every first chunk waited ~4 s - reset per request.
-STREAM_FIRST_HOP = int(os.getenv("COSY_STREAM_FIRST_HOP", "15"))
+STREAM_FIRST_HOP = int(os.getenv("COSY_STREAM_FIRST_HOP", "20"))
 STREAM_MAX_HOP = int(os.getenv("COSY_STREAM_MAX_HOP", "100"))
 SYSTEM = "You are a helpful assistant."
 END = "<|endofprompt|>"
