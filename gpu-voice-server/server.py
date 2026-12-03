@@ -430,6 +430,7 @@ async def narrate(request: dict):
         voice_ref = None
 
     logger.info("[Narrate] Generating: %s... (voice: %s)", text[:50], voice_key)
+    text = speakable_numbers(text)
 
     try:
         import re
@@ -713,6 +714,90 @@ _LEADING_DIRECTION = re.compile(
     r"^\s*[a-z][a-z ,'-]{0,80}?(?:\s[—–-]\s|:\s|\.\.\.\s|\s{2,})", re.IGNORECASE
 )
 
+# ── Speakable numbers: years and dates read the British way ──
+# TTS engines read "1978" as a quantity ("one thousand nine hundred..."), and some garble
+# even that. Rewrite years and dates into words before any engine sees them; amounts,
+# phone numbers and other figures are left for the engine.
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+         "fourteen fifteen sixteen seventeen eighteen nineteen").split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_ORD = {"one": "first", "two": "second", "three": "third", "five": "fifth", "eight": "eighth",
+        "nine": "ninth", "twelve": "twelfth"}
+_MONTHS = ("January February March April May June July August September October "
+           "November December").split()
+
+
+def _two(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    t, o = divmod(n, 10)
+    return _TENS[t] + (f"-{_ONES[o]}" if o else "")
+
+
+def _ordinal(n: int) -> str:
+    w = _two(n)
+    head, sep, last = w.rpartition("-")
+    last = _ORD.get(last, last[:-1] + "ieth" if last.endswith("y") else last + "th")
+    return head + sep + last
+
+
+def year_words(y: int) -> str:
+    if 2000 <= y <= 2009:
+        return "two thousand" + (f" and {_ONES[y - 2000]}" if y > 2000 else "")
+    hi, lo = divmod(y, 100)
+    if lo == 0:
+        return f"{_two(hi)} hundred"
+    return f"{_two(hi)} {'oh ' + _ONES[lo] if lo < 10 else _two(lo)}"
+
+
+_MONTH_RE = "|".join(_MONTHS + [m[:3] for m in _MONTHS if len(m) > 3] + ["Sept"])
+_MONTH_OF = {m.lower(): i for i, m in enumerate(_MONTHS)} | {m[:3].lower(): i for i, m in enumerate(_MONTHS)} | {"sept": 8}
+_YEAR = r"(?:1[89]\d\d|20\d\d)"
+# Not a year: money, decimals, thousands separators, long digit runs, or followed by a unit.
+_YEAR_RE = re.compile(
+    r"(?<![£$€\d.,/:-])\b(" + _YEAR + r")\b(?![.,/:-]\d|\d|%)"
+    r"(?!\s*(?:pounds?|quid|pence|p\b|per\b|a (?:week|month|year)|each|people|miles|calls|cases|times))",
+    re.IGNORECASE)
+_DECADE_RE = re.compile(r"(?<![£$€\d])\b(1[89]\d0|20\d0)'?s\b")
+_NUM_DATE_RE = re.compile(r"(?<![\d/.-])\b(\d{1,2})([/.-])(\d{1,2})\2(" + _YEAR + r"|\d{2})\b(?![/.-]?\d)")
+_DAY_MONTH_RE = re.compile(r"\b(?:(the)\s+)?(\d{1,2})(?:st|nd|rd|th)?(?:\s+of)?\s+(" + _MONTH_RE + r")\b\.?", re.IGNORECASE)
+_MONTH_DAY_RE = re.compile(r"\b(" + _MONTH_RE + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?!:)", re.IGNORECASE)
+
+
+def _decade(m) -> str:
+    w = year_words(int(m.group(1)))
+    if w.endswith("hundred"):
+        return w + "s"
+    if w.endswith("y"):
+        return w[:-1] + "ies"
+    return w + "s"
+
+
+def _month(name: str) -> str:
+    k = name.lower()
+    return _MONTHS[_MONTH_OF["sept" if k.startswith("sept") else k[:3]]]
+
+
+def _num_date(m) -> str:
+    d, mo, y = int(m.group(1)), int(m.group(3)), m.group(4)
+    if not (1 <= d <= 31 and 1 <= mo <= 12):
+        return m.group(0)
+    year = int(y) if len(y) == 4 else (1900 + int(y) if int(y) > 30 else 2000 + int(y))
+    return f"the {_ordinal(d)} of {_MONTHS[mo - 1]}, {year_words(year)}"
+
+
+def speakable_numbers(text: str) -> str:
+    if not any(c.isdigit() for c in text):
+        return text
+    text = _NUM_DATE_RE.sub(_num_date, text)
+    text = _DAY_MONTH_RE.sub(lambda m: f"{m.group(1) or 'the'} {_ordinal(int(m.group(2)))} of {_month(m.group(3))}"
+                             if 1 <= int(m.group(2)) <= 31 else m.group(0), text)
+    text = _MONTH_DAY_RE.sub(lambda m: f"{_month(m.group(1))} the {_ordinal(int(m.group(2)))}"
+                             if 1 <= int(m.group(2)) <= 31 else m.group(0), text)
+    text = _DECADE_RE.sub(_decade, text)
+    return _YEAR_RE.sub(lambda m: year_words(int(m.group(1))), text)
+
+
 def sanitize_for_tts(text: str) -> str:
     for p in _STAGE_PATTERNS:
         text = p.sub(" ", text)
@@ -720,6 +805,7 @@ def sanitize_for_tts(text: str) -> str:
     m = _LEADING_DIRECTION.match(text)
     if m and text[m.end():m.end()+1].isupper():
         text = text[m.end():]
+    text = speakable_numbers(text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
 # ── TTS engine selection (Chatterbox in-process, CosyVoice 3 via sidecar) ──
