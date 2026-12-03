@@ -182,7 +182,12 @@ app.post('/api/narrate', async (req, res) => {
       body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: ttsEngine || 'chatterbox', elevenVoiceId: elevenVoiceId || '', pollyVoiceId: pollyVoiceId || '', deepgramVoiceId: deepgramVoiceId || '' }),
     });
     const data = await r.json();
-    res.json(data);
+    // The browser plays this response as raw int16 PCM (streamNarration). Sending the JSON
+    // itself made it play the JSON text as audio - loud static after every session.
+    if (!r.ok || !data.audio) return res.status(r.status === 200 ? 502 : r.status).json({ error: data.detail || 'No audio' });
+    const pcm = Buffer.from(data.audio, 'base64');
+    res.set({ 'Content-Type': 'application/octet-stream', 'X-Sample-Rate': String(data.sampleRate || 24000), 'Content-Length': pcm.length });
+    res.end(pcm);
   } catch (e) {
     res.status(500).json({ error: 'Narration failed: ' + e.message });
   }
