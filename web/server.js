@@ -174,12 +174,12 @@ app.post('/api/criteria', async (req, res) => { await writeFile(CRITERIA_FILE, J
 // ── TTS Narration (proxy to GPU server) ──
 app.post('/api/narrate', async (req, res) => {
   try {
-    const { text, voiceKey, ttsEngine, elevenVoiceId } = req.body;
+    const { text, voiceKey, ttsEngine, elevenVoiceId, pollyVoiceId } = req.body;
     if (!text) return res.status(400).json({ error: 'No text' });
     const r = await fetch(GPU_HEALTH_URL.replace('/health', '/narrate'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: ttsEngine || 'chatterbox', elevenVoiceId: elevenVoiceId || '' }),
+      body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: ttsEngine || 'chatterbox', elevenVoiceId: elevenVoiceId || '', pollyVoiceId: pollyVoiceId || '' }),
     });
     const data = await r.json();
     res.json(data);

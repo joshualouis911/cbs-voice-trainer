@@ -53,7 +53,8 @@ TTS_FIRST_CHUNK_CHARS = int(os.getenv("TTS_FIRST_CHUNK_CHARS", "60"))  # start s
 # ready before that one finishes playing (roughly 1 / real-time factor per engine).
 TTS_RAMP = {"chatterbox": float(os.getenv("TTS_RAMP_CHATTERBOX", "2.0")),
             "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "1.35")),
-            "elevenlabs": float(os.getenv("TTS_RAMP_ELEVENLABS", "3.0"))}
+            "elevenlabs": float(os.getenv("TTS_RAMP_ELEVENLABS", "3.0")),
+            "polly": float(os.getenv("TTS_RAMP_POLLY", "3.0"))}
 TTS_LOOKAHEAD_S = float(os.getenv("TTS_LOOKAHEAD_S", "1.5"))         # max wait for the next piece
 
 # Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
@@ -220,6 +221,7 @@ class VoiceSession:
     tone: str = "neutral"
     tts_engine: str = "chatterbox"
     eleven_voice_id: str = ""
+    polly_voice: str = ""
     conversation: list[dict[str, Any]] = field(default_factory=list)
     audio_buffer: bytearray = field(default_factory=bytearray)
     vad_buffer: bytearray = field(default_factory=bytearray)
@@ -307,6 +309,7 @@ async def health() -> dict[str, Any]:
         "tts_engines": available_engines(),
         "default_tts_engine": DEFAULT_TTS_ENGINE,
         "elevenlabs_voices": ELEVEN_VOICES,
+        "polly_voices": POLLY_VOICES,
         "voices": list(VOICE_REFERENCES.keys()),
     }
 
@@ -366,6 +369,7 @@ async def get_config() -> dict[str, Any]:
         "emotionMap": EMOTION_MAP,
         "ttsEngines": available_engines(),
         "elevenlabsVoices": ELEVEN_VOICES,
+        "pollyVoices": POLLY_VOICES,
         "defaultTtsEngine": DEFAULT_TTS_ENGINE,
     }
 
@@ -403,6 +407,7 @@ async def narrate(request: dict):
     voice_key = normalize_voice_key(request.get("voiceKey", "british_male"))
     engine = normalize_engine(request.get("ttsEngine"))
     eleven_vid = eleven_voice(request.get("elevenVoiceId"))
+    polly_vid = polly_voice(request.get("pollyVoiceId"))
 
     if not text:
         raise HTTPException(status_code=400, detail="No text provided")
@@ -451,6 +456,12 @@ async def narrate(request: dict):
                     wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
                 except Exception as e:
                     logger.warning("[Narrate] CosyVoice failed, using Chatterbox: %s", e)
+            if engine == "polly":
+                try:
+                    pcm = await asyncio.to_thread(polly_synth, sentence, polly_vid)
+                    wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                except Exception as e:
+                    logger.warning("[Narrate] Polly failed, using Chatterbox: %s", e)
             if engine == "elevenlabs":
                 try:
                     pcm = await asyncio.to_thread(elevenlabs_synth, sentence, eleven_vid, "calm")
@@ -517,6 +528,7 @@ async def voice_session(ws: WebSocket) -> None:
         session.tone = tone
         session.tts_engine = normalize_engine(config.get("ttsEngine"))
         session.eleven_voice_id = eleven_voice(config.get("elevenVoiceId"))
+        session.polly_voice = polly_voice(config.get("pollyVoiceId"))
         first_message = config.get("firstMessage", "")
 
         tone_priming = {
@@ -767,9 +779,66 @@ def elevenlabs_synth(text: str, voice_id: str | None, tone: str | None) -> bytes
         return r.read()
 
 
+# ── Amazon Polly (stays in AWS_REGION) ──
+# "Voice:engine" ids. Generative is the most natural; neural is the fallback per voice.
+POLLY_VOICES = json.loads(os.getenv("POLLY_VOICES", "") or json.dumps([
+    {"id": "Amy:generative", "name": "Amy - British female (generative)"},
+    {"id": "Brian:generative", "name": "Brian - British male (generative)"},
+    {"id": "Arthur:neural", "name": "Arthur - British male (neural)"},
+    {"id": "Emma:neural", "name": "Emma - British female (neural)"},
+    {"id": "Niamh:generative", "name": "Niamh - Irish female (generative)"},
+]))
+POLLY_DEFAULT_VOICE = os.getenv("POLLY_DEFAULT_VOICE", POLLY_VOICES[0]["id"] if POLLY_VOICES else "Amy:generative")
+_POLLY_IDS = {v["id"] for v in POLLY_VOICES}
+_polly = {"client": None, "ok": None, "t": 0.0}
+
+
+def polly_client():
+    if _polly["client"] is None:
+        _polly["client"] = boto3.client("polly", region_name=AWS_REGION)
+    return _polly["client"]
+
+
+def polly_available() -> bool:
+    """One cheap DescribeVoices call, re-checked every 5 minutes."""
+    if _polly["ok"] is None or time.time() - _polly["t"] > 300:
+        _polly["t"] = time.time()
+        try:
+            polly_client().describe_voices(LanguageCode="en-GB")
+            _polly["ok"] = True
+        except Exception as e:
+            logger.info("[TTS] Polly unavailable: %s", type(e).__name__)
+            _polly["ok"] = False
+    return bool(_polly["ok"])
+
+
+def polly_voice(voice: str | None) -> str:
+    v = (voice or "").strip()
+    return v if v in _POLLY_IDS else POLLY_DEFAULT_VOICE
+
+
+def polly_synth(text: str, voice: str | None, tone: str | None = None) -> bytes:
+    """Blocking Polly TTS -> int16 PCM mono at SAMPLE_RATE_OUT. Polly PCM is 16 kHz max,
+    so it is resampled to 24 kHz. Polly voices take no tone instruction."""
+    vid, _, engine = polly_voice(voice).partition(":")
+    resp = polly_client().synthesize_speech(Text=text, VoiceId=vid, Engine=engine or "neural",
+                                            OutputFormat="pcm", SampleRate="16000")
+    pcm16 = resp["AudioStream"].read()
+    x = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+    if SAMPLE_RATE_OUT != 16000 and x.size:
+        try:
+            import torchaudio
+            y = torchaudio.functional.resample(torch.from_numpy(x).unsqueeze(0), 16000, SAMPLE_RATE_OUT)[0].numpy()
+        except Exception:
+            n = int(round(x.size * SAMPLE_RATE_OUT / 16000))
+            y = np.interp(np.linspace(0, x.size - 1, n), np.arange(x.size), x).astype(np.float32)
+        x = y
+    return (np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes()
+
+
 def available_engines() -> dict:
     return {"chatterbox": chatterbox_model is not None, "cosyvoice": cosyvoice_available(),
-            "elevenlabs": bool(eleven_key())}
+            "elevenlabs": bool(eleven_key()), "polly": polly_available()}
 
 
 def normalize_engine(engine) -> str:
@@ -780,7 +849,10 @@ def normalize_engine(engine) -> str:
     if e == "elevenlabs" and not eleven_key():
         logger.warning("[TTS] ElevenLabs requested but no API key - using Chatterbox")
         return "chatterbox"
-    return e if e in ("chatterbox", "cosyvoice", "elevenlabs") else "chatterbox"
+    if e == "polly" and not polly_available():
+        logger.warning("[TTS] Polly requested but unavailable - using Chatterbox")
+        return "chatterbox"
+    return e if e in ("chatterbox", "cosyvoice", "elevenlabs", "polly") else "chatterbox"
 
 
 def cosyvoice_synth(text: str, voice_key: str, tone: str) -> bytes:
@@ -821,6 +893,13 @@ async def synth_sentence(session: VoiceSession, text: str) -> bytes:
         return chatterbox_model.generate(**kwargs)
 
     def _gen() -> bytes:
+        if session.tts_engine == "polly":
+            try:
+                pcm = polly_synth(text, session.polly_voice, session.tone)
+                if pcm:
+                    return pcm
+            except Exception as e:
+                logger.warning("[TTS] Polly failed, falling back to Chatterbox: %s", e)
         if session.tts_engine == "elevenlabs":
             try:
                 pcm = elevenlabs_synth(text, session.eleven_voice_id, session.tone)
