@@ -55,7 +55,7 @@ TTS_RAMP = {"chatterbox": float(os.getenv("TTS_RAMP_CHATTERBOX", "2.0")),
             "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "1.35")),
             "elevenlabs": float(os.getenv("TTS_RAMP_ELEVENLABS", "3.0")),
             "polly": float(os.getenv("TTS_RAMP_POLLY", "3.0")),
-            "deepgram": float(os.getenv("TTS_RAMP_DEEPGRAM", "3.0"))}
+            "deepgram": float(os.getenv("TTS_RAMP_DEEPGRAM", "1.3"))}
 TTS_LOOKAHEAD_S = float(os.getenv("TTS_LOOKAHEAD_S", "1.5"))         # max wait for the next piece
 
 # Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
