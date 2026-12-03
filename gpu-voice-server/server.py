@@ -44,6 +44,11 @@ BARGE_IN_FRAMES = 4                 # consecutive VAD-positive frames (~32ms eac
                                     # confirm a real interruption, not echo/cough (~128ms)
 TTS_SEND_CHUNK = 8192               # bytes per binary frame: 4096 int16 @24k â‰ˆ 170ms
 MAX_CLAUSE_CHARS = 180             # force a flush on long run-ons lacking sentence punctuation
+# TTS chunking: a short opener ("Yeah,") followed by a long sentence leaves a gap while the
+# long one is generated. Merge short pieces into the next and split long ones at a comma.
+TTS_MIN_CHUNK_CHARS = int(os.getenv("TTS_MIN_CHUNK_CHARS", "30"))   # 0 disables merging
+TTS_MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "110"))
+TTS_LOOKAHEAD_S = float(os.getenv("TTS_LOOKAHEAD_S", "1.5"))         # max wait for the next piece
 
 # Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
 VOICE_CONDS: dict = {}
@@ -564,6 +569,25 @@ def _split_sentences(text: str) -> list[str]:
     return out
 
 
+def _split_long(text: str, max_chars: int = TTS_MAX_CHUNK_CHARS) -> list[str]:
+    """Split text longer than max_chars at the last comma/semicolon/dash before the limit
+    (or a space), so no chunk takes much longer to generate than the previous one plays."""
+    out: list[str] = []
+    text = text.strip()
+    while max_chars > 0 and len(text) > max_chars:
+        cut = max(text.rfind(",", 0, max_chars), text.rfind(";", 0, max_chars),
+                  text.rfind(" - ", 0, max_chars), text.rfind("\u2014", 0, max_chars))
+        if cut < 20:
+            cut = text.rfind(" ", 0, max_chars)
+        if cut < 20:
+            break
+        out.append(text[: cut + 1].strip())
+        text = text[cut + 1:].strip()
+    if text:
+        out.append(text)
+    return out
+
+
 # STT: numpy in, no temp file, greedy
 def transcribe(audio_bytes: bytes) -> str:
     pcm_float = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
@@ -721,6 +745,8 @@ async def llm_sentence_producer(session: VoiceSession, queue: "asyncio.Queue") -
 
     def _run() -> None:
         buf = ""
+        t_req = time.time()
+        first_tok = first_sent = None
         try:
             resp = bedrock_client.converse_stream(
                 modelId=LLM_MODEL_ID,
@@ -733,13 +759,21 @@ async def llm_sentence_producer(session: VoiceSession, queue: "asyncio.Queue") -
                 delta = event.get("contentBlockDelta", {}).get("delta", {}).get("text")
                 if not delta:
                     continue
+                if first_tok is None:
+                    first_tok = time.time()
+                    logger.info("[TIMING] LLM first token: %.0fms", (first_tok - t_req) * 1000)
                 buf += delta
                 while True:
                     sentence, buf = _pop_sentence(buf)
                     if sentence is None:
                         break
                     if sentence:
+                        if first_sent is None:
+                            first_sent = time.time()
+                            logger.info("[TIMING] LLM first sentence: %.0fms (%d chars)",
+                                        (first_sent - t_req) * 1000, len(sentence))
                         loop.call_soon_threadsafe(queue.put_nowait, sentence)
+            logger.info("[TIMING] LLM complete: %.0fms", (time.time() - t_req) * 1000)
             tail = _clean(buf).strip()
             if tail and not session.cancel_event.is_set():
                 loop.call_soon_threadsafe(queue.put_nowait, tail)
@@ -765,18 +799,32 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
 
     parts: list[str] = []
     first_audio_at = None
+    play_end = None              # when the browser should finish playing what's been sent
+    gaps_ms: list[int] = []      # estimated silence before each chunk after the first
 
     async def _speak_one(sentence: str) -> bool:
         """Synth one sentence and stream it. Returns False if barged mid-way."""
-        nonlocal first_audio_at
+        nonlocal first_audio_at, play_end
         parts.append(sentence)
         await safe_send_json(ws, {"type": "transcript_delta", "role": "ASSISTANT", "text": sentence})
+        t_syn = time.time()
         pcm = await synth_sentence(session, sentence)
+        syn_ms = (time.time() - t_syn) * 1000
         if session.cancel_event.is_set():
             return False
         if not pcm:
             logger.warning("[TTS] empty audio for sentence, skipping: %r", sentence[:60])
             return True  # keep the turn going rather than streaming silence
+        now = time.time()
+        dur = len(pcm) / (SAMPLE_RATE_OUT * 2)
+        gap_note = ""
+        if play_end is not None:
+            gap = max(0.0, now - play_end) * 1000
+            gaps_ms.append(int(gap))
+            gap_note = f", silence before it ~{gap:.0f}ms"
+        play_end = max(now, play_end or now) + dur
+        logger.info("[TIMING] tts %s: %d chars -> %.2fs audio in %.0fms%s",
+                    session.tts_engine, len(sentence), dur, syn_ms, gap_note)
         if first_audio_at is None:
             first_audio_at = time.time()
             logger.info("[TIMING] time-to-first-audio: %.0fms", (first_audio_at - t0) * 1000)
@@ -786,12 +834,34 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
             await safe_send_bytes(ws, pcm[i:i + TTS_SEND_CHUNK])
         return True
 
+    async def _next_chunk():
+        """Next piece to speak, merging short pieces with what follows (waiting at most
+        TTS_LOOKAHEAD_S for it). Returns (text or None, producer_finished)."""
+        s = await queue.get()
+        if s is None:
+            return None, True
+        while len(s) < TTS_MIN_CHUNK_CHARS and not session.cancel_event.is_set():
+            try:
+                nxt = await asyncio.wait_for(queue.get(), timeout=TTS_LOOKAHEAD_S)
+            except asyncio.TimeoutError:
+                break
+            if nxt is None:
+                return s, True
+            s = f"{s} {nxt}"
+        return s, False
+
     try:
-        while True:
-            sentence = await queue.get()
+        finished = False
+        while not finished:
+            sentence, finished = await _next_chunk()
             if sentence is None or session.cancel_event.is_set():
                 break
-            if not await _speak_one(sentence):
+            barged = False
+            for piece in _split_long(sentence):
+                if session.cancel_event.is_set() or not await _speak_one(piece):
+                    barged = True
+                    break
+            if barged:
                 break
         # Producer finished with nothing usable â†’ speak the fallback if provided.
         if not parts and fallback and not session.cancel_event.is_set():
@@ -805,6 +875,9 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await producer
 
+        if gaps_ms:
+            logger.info("[TIMING] turn: %d chunks, total silence ~%dms (max %dms)",
+                        len(parts), sum(gaps_ms), max(gaps_ms))
         full = _clean(" ".join(parts)).strip()
         if full:
             session.conversation.append({"role": "assistant", "content": [{"text": full}]})
