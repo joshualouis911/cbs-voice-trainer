@@ -47,6 +47,7 @@ AI_COOLDOWN_MS = int(os.getenv("AI_COOLDOWN_MS", "200"))
 BARGE_IN_FRAMES = int(os.getenv("BARGE_IN_FRAMES", "8"))
 BARGE_IN_VAD = float(os.getenv("BARGE_IN_VAD", "0.7"))
 BARGE_IN_GRACE_MS = int(os.getenv("BARGE_IN_GRACE_MS", "800"))   # after a reply's first audio
+PLAYBACK_MARGIN_MS = int(os.getenv("PLAYBACK_MARGIN_MS", "400"))  # browser output + network latency
 TTS_SEND_CHUNK = 8192               # bytes per binary frame: 4096 int16 @24k â‰ˆ 170ms
 MAX_CLAUSE_CHARS = 180             # force a flush on long run-ons lacking sentence punctuation
 # TTS chunking: a short opener ("Yeah,") followed by a long sentence leaves a gap while the
@@ -242,6 +243,7 @@ class VoiceSession:
     ai_speaking: bool = False
     barge_frames: int = 0
     audio_started_at: float = 0.0        # first audio of the current reply (barge-in grace)
+    playback_until: float = 0.0          # when the browser should finish playing the last reply
     tts_task: "asyncio.Task | None" = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -1478,6 +1480,10 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
         await safe_send_json(ws, {"type": "speaking", "speaking": False})
         await safe_send_json(ws, {"type": "turn_end", "role": "ASSISTANT"})
 
+        # Audio is sent faster than real time, so the browser is often still playing the
+        # end of the reply when we get here. Keep treating the caller as audible until then,
+        # or the mic picks up the tail and the caller answers itself.
+        session.playback_until = 0.0 if session.cancel_event.is_set() else max(play_end or 0.0, time.time())
         session.ai_speaking = False
         session.processing = False
         session.barge_frames = 0
@@ -1512,6 +1518,7 @@ async def trigger_barge_in(ws, session) -> None:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
     session.ai_speaking = False
+    session.playback_until = 0.0
     session.barge_frames = 0
 
 
@@ -1544,6 +1551,20 @@ async def generate_opening(ws, session, config) -> None:
 
 
 # â”€â”€ orchestrator: STT, then launch the speaking task and RETURN â”€â”€
+def _is_echo(user_text: str, ai_text: str) -> bool:
+    """True if the 'user' utterance is really the caller's own last reply heard back
+    through the speakers: its words appear, in order, in what the caller just said."""
+    import difflib
+    u = re.findall(r"[a-z']+", user_text.lower())
+    a = re.findall(r"[a-z']+", ai_text.lower())
+    if not u or not a:
+        return False
+    if len(u) == 1:
+        return len(u[0]) >= 6 and u[0] in a[-12:]
+    m = difflib.SequenceMatcher(None, u, a, autojunk=False).find_longest_match(0, len(u), 0, len(a))
+    return m.size >= max(2, 0.6 * len(u))
+
+
 async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: bytes) -> None:
     """STT + filtering, then kick off the streaming speak as a background task.
     Returns immediately so the receive loop keeps reading mic audio (enables barge-in)."""
@@ -1564,6 +1585,13 @@ async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: b
             session.processing = False
             return
 
+        last_ai = next((m["content"][0]["text"] for m in reversed(session.conversation)
+                        if m.get("role") == "assistant"), "")
+        if last_ai and time.time() - session.playback_until < 8 and _is_echo(user_text, last_ai):
+            logger.info("[STT] filtered echo of the caller's own reply: %r", user_text[:60])
+            session.processing = False
+            return
+
         await safe_send_json(ws, {"type": "transcript", "role": "USER", "text": user_text})
         await safe_send_json(ws, {"type": "turn_end", "role": "USER"})
         session.conversation.append({"role": "user", "content": [{"text": user_text}]})
@@ -1580,13 +1608,16 @@ async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: b
 async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: bytes) -> None:
     """VAD on incoming PCM. While listening: endpoint -> process_utterance.
     While the AI is speaking: watch for sustained user speech -> barge-in."""
+    # The caller is audible while generating AND until the browser has played the rest
+    # of the reply (plus a margin for network/output latency).
+    audible = session.ai_speaking or time.time() < session.playback_until + (AI_COOLDOWN_MS + PLAYBACK_MARGIN_MS) / 1000
     # STT/LLM in flight but AI not yet audible: ignore mic so the tail of the user's
     # own utterance doesn't re-trigger capture.
-    if session.processing and not session.ai_speaking:
+    if session.processing and not audible:
         return
 
     session.vad_buffer.extend(pcm_bytes)
-    if not session.ai_speaking:
+    if not audible:
         session.audio_buffer.extend(pcm_bytes)
 
     vad_chunk = 1024  # bytes = 512 samples @16k = 32ms (Silero canonical window)
@@ -1601,8 +1632,8 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
             continue
         speaking_now = prob > VAD_THRESHOLD
 
-        # ---- AI is speaking: barge-in path ----
-        if session.ai_speaking:
+        # ---- AI is speaking (or its audio is still playing): barge-in path ----
+        if audible:
             since = time.time() - session.audio_started_at if session.audio_started_at else 0.0
             if prob > BARGE_IN_VAD and since * 1000 >= BARGE_IN_GRACE_MS:
                 session.barge_frames += 1
