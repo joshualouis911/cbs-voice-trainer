@@ -55,7 +55,8 @@ TTS_RAMP = {"chatterbox": float(os.getenv("TTS_RAMP_CHATTERBOX", "2.0")),
             "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "1.35")),
             "elevenlabs": float(os.getenv("TTS_RAMP_ELEVENLABS", "3.0")),
             "polly": float(os.getenv("TTS_RAMP_POLLY", "3.0")),
-            "deepgram": float(os.getenv("TTS_RAMP_DEEPGRAM", "1.3"))}
+            "deepgram": float(os.getenv("TTS_RAMP_DEEPGRAM", "1.3")),
+            "qwen": float(os.getenv("TTS_RAMP_QWEN", "1.6"))}
 TTS_LOOKAHEAD_S = float(os.getenv("TTS_LOOKAHEAD_S", "1.5"))         # max wait for the next piece
 
 # Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
@@ -461,6 +462,12 @@ async def narrate(request: dict):
                     wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
                 except Exception as e:
                     logger.warning("[Narrate] CosyVoice failed, using Chatterbox: %s", e)
+            if engine == "qwen":
+                try:
+                    pcm = await asyncio.to_thread(qwen_synth, sentence, voice_key)
+                    wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                except Exception as e:
+                    logger.warning("[Narrate] Qwen3-TTS failed, using Chatterbox: %s", e)
             if engine == "deepgram":
                 try:
                     pcm = await asyncio.to_thread(deepgram_synth, sentence, dg_vid, "calm")
@@ -930,10 +937,83 @@ def deepgram_synth(text: str, voice: str | None, tone: str | None = None) -> byt
     raise last
 
 
+# ── Qwen3-TTS voice cloning on a SageMaker endpoint (eu-west-2) ──
+QWEN_ENDPOINT = os.getenv("QWEN_TTS_ENDPOINT", "cms-voice-qwen3tts-test")
+QWEN_PROMPT_DIR = os.getenv("QWEN_PROMPT_DIR", "/app/voices/.cosyvoice")
+_qwen = {"client": None, "ok": False, "t": 0.0, "refs": {}, "thread": None, "last_err": ""}
+
+
+def qwen_client():
+    if _qwen["client"] is None:
+        from botocore.config import Config as _BotoConfig
+        _qwen["client"] = boto3.client("sagemaker-runtime", region_name=AWS_REGION,
+                                       config=_BotoConfig(read_timeout=90, connect_timeout=5, retries={"max_attempts": 1}))
+    return _qwen["client"]
+
+
+def _qwen_ref(voice_key: str | None):
+    """(base64 wav, transcript) for a voice, from the CosyVoice prompt cache (<=12 s, 16 kHz)."""
+    import base64, glob
+    keys = [voice_key] if voice_key else []
+    keys += sorted(os.path.basename(f)[:-len(".16k.wav")] for f in glob.glob(os.path.join(QWEN_PROMPT_DIR, "*.16k.wav")))
+    for k in keys:
+        if not k:
+            continue
+        if k in _qwen["refs"]:
+            return _qwen["refs"][k]
+        wav, meta = os.path.join(QWEN_PROMPT_DIR, f"{k}.16k.wav"), os.path.join(QWEN_PROMPT_DIR, f"{k}.json")
+        if os.path.exists(wav) and os.path.exists(meta):
+            ref = (base64.b64encode(open(wav, "rb").read()).decode(), json.load(open(meta)).get("text", ""))
+            _qwen["refs"][k] = ref
+            return ref
+    raise RuntimeError("no Qwen reference clip available")
+
+
+def qwen_synth(text: str, voice_key: str | None) -> bytes:
+    """Blocking Qwen3-TTS clone -> int16 PCM mono at SAMPLE_RATE_OUT."""
+    import io as _io
+    import soundfile as _sf
+    b64, ref_text = _qwen_ref(voice_key)
+    body = {"model": "/opt/ml/model", "input": text, "task_type": "Base", "language": "English",
+            "ref_audio": "data:audio/wav;base64," + b64, "ref_text": ref_text, "response_format": "wav"}
+    r = qwen_client().invoke_endpoint(EndpointName=QWEN_ENDPOINT, ContentType="application/json",
+                                      CustomAttributes="route=/v1/audio/speech", Body=json.dumps(body))
+    x, sr = _sf.read(_io.BytesIO(r["Body"].read()), dtype="float32")
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if sr != SAMPLE_RATE_OUT and x.size:
+        n = int(round(x.size * SAMPLE_RATE_OUT / sr))
+        x = np.interp(np.linspace(0, x.size - 1, n), np.arange(x.size), x).astype(np.float32)
+    return (np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes()
+
+
+def _qwen_watch():
+    """Background probe: marks the endpoint available when it answers (also keeps it warm)."""
+    while True:
+        try:
+            qwen_synth("Hello.", None)
+            if not _qwen["ok"]:
+                logger.info("[TTS] Qwen3-TTS endpoint %s is available", QWEN_ENDPOINT)
+            _qwen["ok"], _qwen["last_err"] = True, ""
+        except Exception as e:
+            if _qwen["ok"] or _qwen["last_err"] != type(e).__name__:
+                logger.info("[TTS] Qwen3-TTS endpoint %s unavailable: %s", QWEN_ENDPOINT, str(e)[:160])
+            _qwen["ok"], _qwen["last_err"] = False, type(e).__name__
+        _qwen["t"] = time.time()
+        time.sleep(300 if _qwen["ok"] else 60)
+
+
+def qwen_available() -> bool:
+    if _qwen["thread"] is None:
+        _qwen["thread"] = threading.Thread(target=_qwen_watch, daemon=True, name="qwen-watch")
+        _qwen["thread"].start()
+    return bool(_qwen["ok"])
+
+
 def available_engines() -> dict:
     return {"chatterbox": chatterbox_model is not None, "cosyvoice": cosyvoice_available(),
             "elevenlabs": bool(eleven_key()), "polly": polly_available(),
-            "deepgram": bool(deepgram_key())}
+            "deepgram": bool(deepgram_key()), "qwen": qwen_available()}
 
 
 def normalize_engine(engine) -> str:
@@ -950,7 +1030,10 @@ def normalize_engine(engine) -> str:
     if e == "deepgram" and not deepgram_key():
         logger.warning("[TTS] Deepgram requested but no API key - using Chatterbox")
         return "chatterbox"
-    return e if e in ("chatterbox", "cosyvoice", "elevenlabs", "polly", "deepgram") else "chatterbox"
+    if e == "qwen" and not qwen_available():
+        logger.warning("[TTS] Qwen3-TTS requested but endpoint unavailable - using Chatterbox")
+        return "chatterbox"
+    return e if e in ("chatterbox", "cosyvoice", "elevenlabs", "polly", "deepgram", "qwen") else "chatterbox"
 
 
 def cosyvoice_synth(text: str, voice_key: str, tone: str) -> bytes:
@@ -991,6 +1074,13 @@ async def synth_sentence(session: VoiceSession, text: str) -> bytes:
         return chatterbox_model.generate(**kwargs)
 
     def _gen() -> bytes:
+        if session.tts_engine == "qwen":
+            try:
+                pcm = qwen_synth(text, session.voice_key)
+                if pcm:
+                    return pcm
+            except Exception as e:
+                logger.warning("[TTS] Qwen3-TTS failed, falling back to Chatterbox: %s", e)
         if session.tts_engine == "deepgram":
             try:
                 pcm = deepgram_synth(text, session.deepgram_voice, session.tone)

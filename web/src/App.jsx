@@ -374,6 +374,7 @@ export default function CMSVoiceTraining() {
   const [pollyVoices, setPollyVoices] = useState([]);
   const [pollyVoiceId, setPollyVoiceId] = useState(() => { try { return localStorage.getItem('pollyVoiceId') || ''; } catch { return ''; } });
   const [deepgramReady, setDeepgramReady] = useState(false);
+  const [qwenReady, setQwenReady] = useState(false);
   const [deepgramVoices, setDeepgramVoices] = useState([]);
   const [deepgramVoiceId, setDeepgramVoiceId] = useState(() => { try { return localStorage.getItem('deepgramVoiceId') || ''; } catch { return ''; } });
   useEffect(() => { fetch('/api/voice-health').then(r => r.json()).then(d => {
@@ -383,6 +384,7 @@ export default function CMSVoiceTraining() {
     setPollyReady(!!(d.tts_engines && d.tts_engines.polly));
     setPollyVoices(Array.isArray(d.polly_voices) ? d.polly_voices : []);
     setDeepgramReady(!!(d.tts_engines && d.tts_engines.deepgram));
+    setQwenReady(!!(d.tts_engines && d.tts_engines.qwen));
     setDeepgramVoices(Array.isArray(d.deepgram_voices) ? d.deepgram_voices : []);
   }).catch(() => {}); }, []);
   const chooseEngine = (e) => { setTtsEngine(e); try { localStorage.setItem('ttsEngine', e); } catch {} };
@@ -750,6 +752,7 @@ export default function CMSVoiceTraining() {
               <option value="elevenlabs" disabled={!elevenReady}>ElevenLabs (cloud){elevenReady ? "" : " (not configured)"}</option>
               <option value="polly" disabled={!pollyReady}>Amazon Polly (AWS London){pollyReady ? "" : " (unavailable)"}</option>
               <option value="deepgram" disabled={!deepgramReady}>Deepgram (cloud, EU){deepgramReady ? "" : " (not configured)"}</option>
+              <option value="qwen" disabled={!qwenReady}>Qwen3-TTS clone (SageMaker London){qwenReady ? "" : " (endpoint off)"}</option>
             </select>
             {ttsEngine === "deepgram" && deepgramVoices.length > 0 && (
               <select aria-label="Deepgram voice" value={deepgramVoiceId || deepgramVoices[0].id} onChange={e => chooseDeepgramVoice(e.target.value)}
