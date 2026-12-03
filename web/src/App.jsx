@@ -228,6 +228,7 @@ RULES:
         firstMessage: promptData.firstMessage || '',
         opensCall: promptData.opensCall !== false,
         ttsEngine: promptData.ttsEngine || 'chatterbox',
+        elevenVoiceId: promptData.elevenVoiceId || '',
       }));
     };
 
@@ -364,8 +365,16 @@ export default function CMSVoiceTraining() {
   const [narrationPlaying, setNarrationPlaying] = useState(false);
   const [ttsEngine, setTtsEngine] = useState(() => { try { return localStorage.getItem('ttsEngine') || 'chatterbox'; } catch { return 'chatterbox'; } });
   const [cosyReady, setCosyReady] = useState(false);
-  useEffect(() => { fetch('/api/voice-health').then(r => r.json()).then(d => setCosyReady(!!(d.tts_engines && d.tts_engines.cosyvoice))).catch(() => {}); }, []);
+  const [elevenReady, setElevenReady] = useState(false);
+  const [elevenVoices, setElevenVoices] = useState([]);
+  const [elevenVoiceId, setElevenVoiceId] = useState(() => { try { return localStorage.getItem('elevenVoiceId') || ''; } catch { return ''; } });
+  useEffect(() => { fetch('/api/voice-health').then(r => r.json()).then(d => {
+    setCosyReady(!!(d.tts_engines && d.tts_engines.cosyvoice));
+    setElevenReady(!!(d.tts_engines && d.tts_engines.elevenlabs));
+    setElevenVoices(Array.isArray(d.elevenlabs_voices) ? d.elevenlabs_voices : []);
+  }).catch(() => {}); }, []);
   const chooseEngine = (e) => { setTtsEngine(e); try { localStorage.setItem('ttsEngine', e); } catch {} };
+  const chooseElevenVoice = (v) => { setElevenVoiceId(v); try { localStorage.setItem('elevenVoiceId', v); } catch {} };
   const narrationCtxRef = useRef(null);
   const narrationSourcesRef = useRef([]);
   const narrationNextRef = useRef(0);
@@ -419,7 +428,7 @@ export default function CMSVoiceTraining() {
       const res = await fetch('/api/narrate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: (() => { try { return localStorage.getItem('ttsEngine') || 'chatterbox'; } catch { return 'chatterbox'; } })() }),
+        body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: (() => { try { return localStorage.getItem('ttsEngine') || 'chatterbox'; } catch { return 'chatterbox'; } })(), elevenVoiceId: (() => { try { return localStorage.getItem('elevenVoiceId') || ''; } catch { return ''; } })() }),
         signal: controller.signal,
       });
       if (!res.ok || !res.body) throw new Error('narrate ' + res.status);
@@ -571,6 +580,7 @@ export default function CMSVoiceTraining() {
     voiceKey: sc.caller.voiceKey || 'male_british',
     opensCall: sc.caller.opensCall !== false,
     ttsEngine,
+    elevenVoiceId,
   });
 
   const buildFirstMessage = (sc) => {
@@ -721,7 +731,14 @@ export default function CMSVoiceTraining() {
               style={{ background: "#11161c", color: "#e8ecf0", border: "1px solid #24303b", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}>
               <option value="chatterbox">Chatterbox-Turbo</option>
               <option value="cosyvoice" disabled={!cosyReady}>CosyVoice 3{cosyReady ? "" : " (offline)"}</option>
+              <option value="elevenlabs" disabled={!elevenReady}>ElevenLabs (cloud){elevenReady ? "" : " (not configured)"}</option>
             </select>
+            {ttsEngine === "elevenlabs" && elevenVoices.length > 0 && (
+              <select aria-label="ElevenLabs voice" value={elevenVoiceId || elevenVoices[0].id} onChange={e => chooseElevenVoice(e.target.value)}
+                style={{ background: "#11161c", color: "#e8ecf0", border: "1px solid #24303b", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}>
+                {elevenVoices.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+              </select>
+            )}
           </div>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>

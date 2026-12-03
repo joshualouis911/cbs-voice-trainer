@@ -52,7 +52,8 @@ TTS_FIRST_CHUNK_CHARS = int(os.getenv("TTS_FIRST_CHUNK_CHARS", "60"))  # start s
 # Each chunk may be at most this many times longer than the one before it, so it is
 # ready before that one finishes playing (roughly 1 / real-time factor per engine).
 TTS_RAMP = {"chatterbox": float(os.getenv("TTS_RAMP_CHATTERBOX", "2.0")),
-            "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "1.35"))}
+            "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "1.35")),
+            "elevenlabs": float(os.getenv("TTS_RAMP_ELEVENLABS", "3.0"))}
 TTS_LOOKAHEAD_S = float(os.getenv("TTS_LOOKAHEAD_S", "1.5"))         # max wait for the next piece
 
 # Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
@@ -218,6 +219,7 @@ class VoiceSession:
     emotion: dict = field(default_factory=lambda: {"exaggeration": 0.5, "cfg_weight": 0.5})
     tone: str = "neutral"
     tts_engine: str = "chatterbox"
+    eleven_voice_id: str = ""
     conversation: list[dict[str, Any]] = field(default_factory=list)
     audio_buffer: bytearray = field(default_factory=bytearray)
     vad_buffer: bytearray = field(default_factory=bytearray)
@@ -304,6 +306,7 @@ async def health() -> dict[str, Any]:
         },
         "tts_engines": available_engines(),
         "default_tts_engine": DEFAULT_TTS_ENGINE,
+        "elevenlabs_voices": ELEVEN_VOICES,
         "voices": list(VOICE_REFERENCES.keys()),
     }
 
@@ -362,6 +365,7 @@ async def get_config() -> dict[str, Any]:
         "voices": list(VOICE_REFERENCES.keys()),
         "emotionMap": EMOTION_MAP,
         "ttsEngines": available_engines(),
+        "elevenlabsVoices": ELEVEN_VOICES,
         "defaultTtsEngine": DEFAULT_TTS_ENGINE,
     }
 
@@ -398,6 +402,7 @@ async def narrate(request: dict):
     text = request.get("text", "")
     voice_key = normalize_voice_key(request.get("voiceKey", "british_male"))
     engine = normalize_engine(request.get("ttsEngine"))
+    eleven_vid = eleven_voice(request.get("elevenVoiceId"))
 
     if not text:
         raise HTTPException(status_code=400, detail="No text provided")
@@ -446,6 +451,12 @@ async def narrate(request: dict):
                     wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
                 except Exception as e:
                     logger.warning("[Narrate] CosyVoice failed, using Chatterbox: %s", e)
+            if engine == "elevenlabs":
+                try:
+                    pcm = await asyncio.to_thread(elevenlabs_synth, sentence, eleven_vid, "calm")
+                    wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                except Exception as e:
+                    logger.warning("[Narrate] ElevenLabs failed, using Chatterbox: %s", e)
             if wav is None:
                 wav = await loop.run_in_executor(
                     None, lambda s=sentence: chatterbox_generate(s, voice_key if voice_ref else None)
@@ -505,6 +516,7 @@ async def voice_session(ws: WebSocket) -> None:
         session.emotion = EMOTION_MAP.get(tone, {"exaggeration": 0.5, "cfg_weight": 0.5})
         session.tone = tone
         session.tts_engine = normalize_engine(config.get("ttsEngine"))
+        session.eleven_voice_id = eleven_voice(config.get("elevenVoiceId"))
         first_message = config.get("firstMessage", "")
 
         tone_priming = {
@@ -694,8 +706,70 @@ def cosyvoice_available() -> bool:
     return _cosy_ok["ok"]
 
 
+# ── ElevenLabs (cloud TTS; caller text leaves AWS - see README) ──
+ELEVEN_BASE = os.getenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io").rstrip("/")
+ELEVEN_MODEL = os.getenv("ELEVENLABS_MODEL", "eleven_flash_v2_5")
+ELEVEN_KEY_PARAM = os.getenv("ELEVENLABS_KEY_PARAM", "/cms-voice/elevenlabs/api-key")
+# Voices from the Voice-trainer-Restored agent/.env. Override with ELEVENLABS_VOICES (JSON list).
+ELEVEN_VOICES = json.loads(os.getenv("ELEVENLABS_VOICES", "") or json.dumps([
+    {"id": "FERQr24sHirleCqZetlA", "name": "Agent voice (Voice-trainer-Restored)"},
+    {"id": "lUTamkMw7gOzZbFIwmq4", "name": "James - British male"},
+    {"id": "oW8bn5YtBB89X2nJ0DT9", "name": "Verity - British female"},
+    {"id": "NHRgOEwqx5WZNClv5sat", "name": "Chelsea - American female"},
+]))
+ELEVEN_DEFAULT_VOICE = os.getenv("ELEVENLABS_DEFAULT_VOICE", ELEVEN_VOICES[0]["id"] if ELEVEN_VOICES else "")
+# Flash/Turbo models take no tone instruction; lower stability = more expressive delivery.
+ELEVEN_TONE_STABILITY = {"neutral": 0.5, "calm": 0.65, "nervous": 0.35, "confused": 0.4, "frustrated": 0.35,
+                         "angry": 0.3, "upset": 0.3, "demanding": 0.4, "distressed": 0.25}
+_eleven = {"key": None, "t": 0.0}
+
+
+def eleven_key():
+    """API key from env or SSM SecureString; failures are retried at most once a minute."""
+    if _eleven["key"]:
+        return _eleven["key"]
+    if os.getenv("ELEVENLABS_API_KEY"):
+        _eleven["key"] = os.environ["ELEVENLABS_API_KEY"].strip()
+        return _eleven["key"]
+    if time.time() - _eleven["t"] < 60:
+        return None
+    _eleven["t"] = time.time()
+    try:
+        ssm = boto3.client("ssm", region_name=AWS_REGION)
+        _eleven["key"] = ssm.get_parameter(Name=ELEVEN_KEY_PARAM, WithDecryption=True)["Parameter"]["Value"].strip()
+        logger.info("[TTS] ElevenLabs key loaded from SSM %s", ELEVEN_KEY_PARAM)
+    except Exception as e:
+        logger.info("[TTS] ElevenLabs unavailable (no key at %s): %s", ELEVEN_KEY_PARAM, type(e).__name__)
+    return _eleven["key"]
+
+
+def eleven_voice(voice_id: str | None) -> str:
+    v = (voice_id or "").strip()
+    return v if re.fullmatch(r"[A-Za-z0-9]{10,40}", v) else ELEVEN_DEFAULT_VOICE
+
+
+def elevenlabs_synth(text: str, voice_id: str | None, tone: str | None) -> bytes:
+    """Blocking ElevenLabs TTS; returns int16 PCM mono at SAMPLE_RATE_OUT (24 kHz)."""
+    key = eleven_key()
+    if not key:
+        raise RuntimeError("ElevenLabs API key not configured")
+    vid = eleven_voice(voice_id)
+    body = json.dumps({
+        "text": text,
+        "model_id": ELEVEN_MODEL,
+        "voice_settings": {"stability": ELEVEN_TONE_STABILITY.get((tone or "neutral").lower(), 0.5),
+                           "similarity_boost": 0.8, "speed": 1.0},
+    }).encode()
+    url = f"{ELEVEN_BASE}/v1/text-to-speech/{vid}?output_format=pcm_{SAMPLE_RATE_OUT}"
+    req = _urlreq.Request(url, data=body, method="POST",
+                          headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/pcm"})
+    with _urlreq.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
 def available_engines() -> dict:
-    return {"chatterbox": chatterbox_model is not None, "cosyvoice": cosyvoice_available()}
+    return {"chatterbox": chatterbox_model is not None, "cosyvoice": cosyvoice_available(),
+            "elevenlabs": bool(eleven_key())}
 
 
 def normalize_engine(engine) -> str:
@@ -703,7 +777,10 @@ def normalize_engine(engine) -> str:
     if e == "cosyvoice" and not cosyvoice_available():
         logger.warning("[TTS] CosyVoice requested but unavailable - using Chatterbox")
         return "chatterbox"
-    return e if e in ("chatterbox", "cosyvoice") else "chatterbox"
+    if e == "elevenlabs" and not eleven_key():
+        logger.warning("[TTS] ElevenLabs requested but no API key - using Chatterbox")
+        return "chatterbox"
+    return e if e in ("chatterbox", "cosyvoice", "elevenlabs") else "chatterbox"
 
 
 def cosyvoice_synth(text: str, voice_key: str, tone: str) -> bytes:
@@ -744,6 +821,13 @@ async def synth_sentence(session: VoiceSession, text: str) -> bytes:
         return chatterbox_model.generate(**kwargs)
 
     def _gen() -> bytes:
+        if session.tts_engine == "elevenlabs":
+            try:
+                pcm = elevenlabs_synth(text, session.eleven_voice_id, session.tone)
+                if pcm:
+                    return pcm
+            except Exception as e:
+                logger.warning("[TTS] ElevenLabs failed, falling back to Chatterbox: %s", e)
         if session.tts_engine == "cosyvoice":
             try:
                 pcm = cosyvoice_synth(text, session.voice_key, session.tone)
