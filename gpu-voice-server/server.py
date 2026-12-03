@@ -40,8 +40,13 @@ MIN_AUDIO_BYTES = int(os.getenv("MIN_AUDIO_BYTES", "12000"))
 AI_COOLDOWN_MS = int(os.getenv("AI_COOLDOWN_MS", "200"))
 
 #Streaming pipeline constants
-BARGE_IN_FRAMES = 4                 # consecutive VAD-positive frames (~32ms each) to
-                                    # confirm a real interruption, not echo/cough (~128ms)
+# Barge-in: consecutive VAD-positive frames (~32ms each) to confirm a real interruption.
+# 4 frames (~128ms) fired on speaker echo of the caller's own first words, cutting replies
+# after "Yeah," - the browser's echo canceller hasn't converged yet. So: need ~256ms of
+# speech at a higher VAD confidence, and ignore the first moments of each reply.
+BARGE_IN_FRAMES = int(os.getenv("BARGE_IN_FRAMES", "8"))
+BARGE_IN_VAD = float(os.getenv("BARGE_IN_VAD", "0.7"))
+BARGE_IN_GRACE_MS = int(os.getenv("BARGE_IN_GRACE_MS", "800"))   # after a reply's first audio
 TTS_SEND_CHUNK = 8192               # bytes per binary frame: 4096 int16 @24k â‰ˆ 170ms
 MAX_CLAUSE_CHARS = 180             # force a flush on long run-ons lacking sentence punctuation
 # TTS chunking: a short opener ("Yeah,") followed by a long sentence leaves a gap while the
@@ -236,6 +241,7 @@ class VoiceSession:
     # streaming pipeline / barge-in state â”€â”€
     ai_speaking: bool = False
     barge_frames: int = 0
+    audio_started_at: float = 0.0        # first audio of the current reply (barge-in grace)
     tts_task: "asyncio.Task | None" = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -1201,6 +1207,7 @@ async def _static_text_producer(text: str, queue: "asyncio.Queue") -> None:
 async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) -> None:
     session.ai_speaking = True
     session.barge_frames = 0
+    session.audio_started_at = 0.0
     await safe_send_json(ws, {"type": "speaking", "speaking": True})
 
     parts: list[str] = []
@@ -1237,7 +1244,7 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
         logger.info("[TIMING] tts %s: %d chars -> %.2fs audio in %.0fms%s",
                     session.tts_engine, len(sentence), dur, syn_ms, gap_note)
         if first_audio_at is None:
-            first_audio_at = time.time()
+            first_audio_at = session.audio_started_at = time.time()
             logger.info("[TIMING] time-to-first-audio: %.0fms", (first_audio_at - t0) * 1000)
         for i in range(0, len(pcm), TTS_SEND_CHUNK):
             if session.cancel_event.is_set():
@@ -1300,7 +1307,7 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
                         gap_first = int(max(0.0, now - play_end) * 1000)
                         gaps_ms.append(gap_first)
                     if first_audio_at is None:
-                        first_audio_at = now
+                        first_audio_at = session.audio_started_at = now
                         logger.info("[TIMING] time-to-first-audio: %.0fms", (first_audio_at - t0) * 1000)
                 elif play_end is not None and now > play_end:
                     stutter += now - play_end          # buffer ran dry mid-sentence
@@ -1510,9 +1517,12 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
 
         # ---- AI is speaking: barge-in path ----
         if session.ai_speaking:
-            if speaking_now:
+            since = time.time() - session.audio_started_at if session.audio_started_at else 0.0
+            if prob > BARGE_IN_VAD and since * 1000 >= BARGE_IN_GRACE_MS:
                 session.barge_frames += 1
                 if session.barge_frames >= BARGE_IN_FRAMES:
+                    logger.info("[BargeIn] %d frames of speech (VAD %.2f) %.1fs into the reply",
+                                session.barge_frames, prob, since)
                     await trigger_barge_in(ws, session)
                     # Begin capturing the interrupting utterance right away.
                     session.audio_buffer = bytearray(chunk)
