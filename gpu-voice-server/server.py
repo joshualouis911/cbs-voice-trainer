@@ -54,7 +54,8 @@ TTS_FIRST_CHUNK_CHARS = int(os.getenv("TTS_FIRST_CHUNK_CHARS", "60"))  # start s
 TTS_RAMP = {"chatterbox": float(os.getenv("TTS_RAMP_CHATTERBOX", "2.0")),
             "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "1.35")),
             "elevenlabs": float(os.getenv("TTS_RAMP_ELEVENLABS", "3.0")),
-            "polly": float(os.getenv("TTS_RAMP_POLLY", "3.0"))}
+            "polly": float(os.getenv("TTS_RAMP_POLLY", "3.0")),
+            "deepgram": float(os.getenv("TTS_RAMP_DEEPGRAM", "3.0"))}
 TTS_LOOKAHEAD_S = float(os.getenv("TTS_LOOKAHEAD_S", "1.5"))         # max wait for the next piece
 
 # Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
@@ -222,6 +223,7 @@ class VoiceSession:
     tts_engine: str = "chatterbox"
     eleven_voice_id: str = ""
     polly_voice: str = ""
+    deepgram_voice: str = ""
     conversation: list[dict[str, Any]] = field(default_factory=list)
     audio_buffer: bytearray = field(default_factory=bytearray)
     vad_buffer: bytearray = field(default_factory=bytearray)
@@ -310,6 +312,7 @@ async def health() -> dict[str, Any]:
         "default_tts_engine": DEFAULT_TTS_ENGINE,
         "elevenlabs_voices": ELEVEN_VOICES,
         "polly_voices": POLLY_VOICES,
+        "deepgram_voices": DG_VOICES,
         "voices": list(VOICE_REFERENCES.keys()),
     }
 
@@ -370,6 +373,7 @@ async def get_config() -> dict[str, Any]:
         "ttsEngines": available_engines(),
         "elevenlabsVoices": ELEVEN_VOICES,
         "pollyVoices": POLLY_VOICES,
+        "deepgramVoices": DG_VOICES,
         "defaultTtsEngine": DEFAULT_TTS_ENGINE,
     }
 
@@ -408,6 +412,7 @@ async def narrate(request: dict):
     engine = normalize_engine(request.get("ttsEngine"))
     eleven_vid = eleven_voice(request.get("elevenVoiceId"))
     polly_vid = polly_voice(request.get("pollyVoiceId"))
+    dg_vid = deepgram_voice(request.get("deepgramVoiceId"))
 
     if not text:
         raise HTTPException(status_code=400, detail="No text provided")
@@ -456,6 +461,12 @@ async def narrate(request: dict):
                     wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
                 except Exception as e:
                     logger.warning("[Narrate] CosyVoice failed, using Chatterbox: %s", e)
+            if engine == "deepgram":
+                try:
+                    pcm = await asyncio.to_thread(deepgram_synth, sentence, dg_vid, "calm")
+                    wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                except Exception as e:
+                    logger.warning("[Narrate] Deepgram failed, using Chatterbox: %s", e)
             if engine == "polly":
                 try:
                     pcm = await asyncio.to_thread(polly_synth, sentence, polly_vid)
@@ -529,6 +540,7 @@ async def voice_session(ws: WebSocket) -> None:
         session.tts_engine = normalize_engine(config.get("ttsEngine"))
         session.eleven_voice_id = eleven_voice(config.get("elevenVoiceId"))
         session.polly_voice = polly_voice(config.get("pollyVoiceId"))
+        session.deepgram_voice = deepgram_voice(config.get("deepgramVoiceId"))
         first_message = config.get("firstMessage", "")
 
         tone_priming = {
@@ -836,9 +848,92 @@ def polly_synth(text: str, voice: str | None, tone: str | None = None) -> bytes:
     return (np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes()
 
 
+# ── Deepgram Flux TTS (cloud; EU endpoint by default) ──
+DG_BASE = os.getenv("DEEPGRAM_BASE_URL", "https://api.eu.deepgram.com").rstrip("/")
+DG_PATH = os.getenv("DEEPGRAM_SPEAK_PATH", "/v2/speak")
+DG_KEY_PARAM = os.getenv("DEEPGRAM_KEY_PARAM", "/cms-voice/deepgram/api-key")
+DG_VOICES = json.loads(os.getenv("DEEPGRAM_VOICES", "") or json.dumps([
+    {"id": "flux-gemma-en", "name": "Gemma - British female, young"},
+    {"id": "flux-colin-en", "name": "Colin - British male, adult"},
+    {"id": "flux-kit-en", "name": "Kit - British male, young adult"},
+    {"id": "flux-sean-en", "name": "Sean - British male, mature"},
+    {"id": "flux-conor-en", "name": "Conor - British male, mature"},
+    {"id": "flux-jack-en", "name": "Jack - British male, adult"},
+    {"id": "flux-rufus-en", "name": "Rufus - British male, adult"},
+    {"id": "flux-tanner-en", "name": "Tanner - British male, adult"},
+    {"id": "flux-maeve-en", "name": "Maeve - Irish female, adult"},
+]))
+DG_DEFAULT_VOICE = os.getenv("DEEPGRAM_DEFAULT_VOICE", DG_VOICES[0]["id"] if DG_VOICES else "flux-gemma-en")
+_DG_IDS = {v["id"] for v in DG_VOICES}
+# Flux 'expressivity' (beta): -2 calm .. 2 animated.
+DG_TONE_EXPRESSIVITY = {"neutral": 0, "calm": -1, "nervous": 1, "confused": 1, "frustrated": 2,
+                        "angry": 2, "upset": 1, "demanding": 1, "distressed": 1}
+_dg = {"key": None, "t": 0.0, "expr_ok": True}
+
+
+def deepgram_key():
+    if _dg["key"]:
+        return _dg["key"]
+    if os.getenv("DEEPGRAM_API_KEY"):
+        _dg["key"] = os.environ["DEEPGRAM_API_KEY"].strip()
+        return _dg["key"]
+    if time.time() - _dg["t"] < 60:
+        return None
+    _dg["t"] = time.time()
+    try:
+        ssm = boto3.client("ssm", region_name=AWS_REGION)
+        _dg["key"] = ssm.get_parameter(Name=DG_KEY_PARAM, WithDecryption=True)["Parameter"]["Value"].strip()
+        logger.info("[TTS] Deepgram key loaded from SSM %s", DG_KEY_PARAM)
+    except Exception as e:
+        logger.info("[TTS] Deepgram unavailable (no key at %s): %s", DG_KEY_PARAM, type(e).__name__)
+    return _dg["key"]
+
+
+def deepgram_voice(voice: str | None) -> str:
+    v = (voice or "").strip()
+    return v if v in _DG_IDS else DG_DEFAULT_VOICE
+
+
+def _wav_payload(b: bytes) -> bytes:
+    """Strip a WAV header if present (streamed WAVs may carry a placeholder data size)."""
+    if b[:4] == b"RIFF":
+        i = b.find(b"data", 12)
+        if i != -1:
+            return b[i + 8:]
+    return b
+
+
+def deepgram_synth(text: str, voice: str | None, tone: str | None = None) -> bytes:
+    """Blocking Deepgram Flux TTS -> int16 PCM mono at SAMPLE_RATE_OUT."""
+    key = deepgram_key()
+    if not key:
+        raise RuntimeError("Deepgram API key not configured")
+    base_q = f"model={deepgram_voice(voice)}&encoding=linear16&sample_rate={SAMPLE_RATE_OUT}&container=wav"
+    expr = DG_TONE_EXPRESSIVITY.get((tone or "neutral").lower(), 0)
+    body = json.dumps({"text": text}).encode()
+    hdrs = {"Authorization": f"Token {key}", "Content-Type": "application/json"}
+    tries = [f"{base_q}&expressivity={expr}", base_q] if (_dg["expr_ok"] and expr) else [base_q]
+    last = None
+    for q in tries:
+        try:
+            req = _urlreq.Request(f"{DG_BASE}{DG_PATH}?{q}", data=body, method="POST", headers=hdrs)
+            with _urlreq.urlopen(req, timeout=30) as r:
+                pcm = _wav_payload(r.read())
+            return pcm[: len(pcm) // 2 * 2]
+        except Exception as e:
+            last = e
+            if "expressivity" in q and getattr(e, "code", None) == 400:
+                _dg["expr_ok"] = False
+                logger.warning("[TTS] Deepgram rejected expressivity; continuing without it")
+                continue
+            raise
+    raise last
+
+
 def available_engines() -> dict:
     return {"chatterbox": chatterbox_model is not None, "cosyvoice": cosyvoice_available(),
-            "elevenlabs": bool(eleven_key()), "polly": polly_available()}
+            "elevenlabs": bool(eleven_key()), "polly": polly_available(),
+            "deepgram": bool(deepgram_key())}
 
 
 def normalize_engine(engine) -> str:
@@ -852,7 +947,10 @@ def normalize_engine(engine) -> str:
     if e == "polly" and not polly_available():
         logger.warning("[TTS] Polly requested but unavailable - using Chatterbox")
         return "chatterbox"
-    return e if e in ("chatterbox", "cosyvoice", "elevenlabs", "polly") else "chatterbox"
+    if e == "deepgram" and not deepgram_key():
+        logger.warning("[TTS] Deepgram requested but no API key - using Chatterbox")
+        return "chatterbox"
+    return e if e in ("chatterbox", "cosyvoice", "elevenlabs", "polly", "deepgram") else "chatterbox"
 
 
 def cosyvoice_synth(text: str, voice_key: str, tone: str) -> bytes:
@@ -893,6 +991,13 @@ async def synth_sentence(session: VoiceSession, text: str) -> bytes:
         return chatterbox_model.generate(**kwargs)
 
     def _gen() -> bytes:
+        if session.tts_engine == "deepgram":
+            try:
+                pcm = deepgram_synth(text, session.deepgram_voice, session.tone)
+                if pcm:
+                    return pcm
+            except Exception as e:
+                logger.warning("[TTS] Deepgram failed, falling back to Chatterbox: %s", e)
         if session.tts_engine == "polly":
             try:
                 pcm = polly_synth(text, session.polly_voice, session.tone)

@@ -230,6 +230,7 @@ RULES:
         ttsEngine: promptData.ttsEngine || 'chatterbox',
         elevenVoiceId: promptData.elevenVoiceId || '',
         pollyVoiceId: promptData.pollyVoiceId || '',
+        deepgramVoiceId: promptData.deepgramVoiceId || '',
       }));
     };
 
@@ -372,16 +373,22 @@ export default function CMSVoiceTraining() {
   const [pollyReady, setPollyReady] = useState(false);
   const [pollyVoices, setPollyVoices] = useState([]);
   const [pollyVoiceId, setPollyVoiceId] = useState(() => { try { return localStorage.getItem('pollyVoiceId') || ''; } catch { return ''; } });
+  const [deepgramReady, setDeepgramReady] = useState(false);
+  const [deepgramVoices, setDeepgramVoices] = useState([]);
+  const [deepgramVoiceId, setDeepgramVoiceId] = useState(() => { try { return localStorage.getItem('deepgramVoiceId') || ''; } catch { return ''; } });
   useEffect(() => { fetch('/api/voice-health').then(r => r.json()).then(d => {
     setCosyReady(!!(d.tts_engines && d.tts_engines.cosyvoice));
     setElevenReady(!!(d.tts_engines && d.tts_engines.elevenlabs));
     setElevenVoices(Array.isArray(d.elevenlabs_voices) ? d.elevenlabs_voices : []);
     setPollyReady(!!(d.tts_engines && d.tts_engines.polly));
     setPollyVoices(Array.isArray(d.polly_voices) ? d.polly_voices : []);
+    setDeepgramReady(!!(d.tts_engines && d.tts_engines.deepgram));
+    setDeepgramVoices(Array.isArray(d.deepgram_voices) ? d.deepgram_voices : []);
   }).catch(() => {}); }, []);
   const chooseEngine = (e) => { setTtsEngine(e); try { localStorage.setItem('ttsEngine', e); } catch {} };
   const chooseElevenVoice = (v) => { setElevenVoiceId(v); try { localStorage.setItem('elevenVoiceId', v); } catch {} };
   const choosePollyVoice = (v) => { setPollyVoiceId(v); try { localStorage.setItem('pollyVoiceId', v); } catch {} };
+  const chooseDeepgramVoice = (v) => { setDeepgramVoiceId(v); try { localStorage.setItem('deepgramVoiceId', v); } catch {} };
   const narrationCtxRef = useRef(null);
   const narrationSourcesRef = useRef([]);
   const narrationNextRef = useRef(0);
@@ -435,7 +442,7 @@ export default function CMSVoiceTraining() {
       const res = await fetch('/api/narrate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: (() => { try { return localStorage.getItem('ttsEngine') || 'chatterbox'; } catch { return 'chatterbox'; } })(), elevenVoiceId: (() => { try { return localStorage.getItem('elevenVoiceId') || ''; } catch { return ''; } })(), pollyVoiceId: (() => { try { return localStorage.getItem('pollyVoiceId') || ''; } catch { return ''; } })() }),
+        body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: (() => { try { return localStorage.getItem('ttsEngine') || 'chatterbox'; } catch { return 'chatterbox'; } })(), elevenVoiceId: (() => { try { return localStorage.getItem('elevenVoiceId') || ''; } catch { return ''; } })(), pollyVoiceId: (() => { try { return localStorage.getItem('pollyVoiceId') || ''; } catch { return ''; } })(), deepgramVoiceId: (() => { try { return localStorage.getItem('deepgramVoiceId') || ''; } catch { return ''; } })() }),
         signal: controller.signal,
       });
       if (!res.ok || !res.body) throw new Error('narrate ' + res.status);
@@ -589,6 +596,7 @@ export default function CMSVoiceTraining() {
     ttsEngine,
     elevenVoiceId,
     pollyVoiceId,
+    deepgramVoiceId,
   });
 
   const buildFirstMessage = (sc) => {
@@ -741,7 +749,14 @@ export default function CMSVoiceTraining() {
               <option value="cosyvoice" disabled={!cosyReady}>CosyVoice 3{cosyReady ? "" : " (offline)"}</option>
               <option value="elevenlabs" disabled={!elevenReady}>ElevenLabs (cloud){elevenReady ? "" : " (not configured)"}</option>
               <option value="polly" disabled={!pollyReady}>Amazon Polly (AWS London){pollyReady ? "" : " (unavailable)"}</option>
+              <option value="deepgram" disabled={!deepgramReady}>Deepgram (cloud, EU){deepgramReady ? "" : " (not configured)"}</option>
             </select>
+            {ttsEngine === "deepgram" && deepgramVoices.length > 0 && (
+              <select aria-label="Deepgram voice" value={deepgramVoiceId || deepgramVoices[0].id} onChange={e => chooseDeepgramVoice(e.target.value)}
+                style={{ background: "#11161c", color: "#e8ecf0", border: "1px solid #24303b", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}>
+                {deepgramVoices.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+              </select>
+            )}
             {ttsEngine === "polly" && pollyVoices.length > 0 && (
               <select aria-label="Polly voice" value={pollyVoiceId || pollyVoices[0].id} onChange={e => choosePollyVoice(e.target.value)}
                 style={{ background: "#11161c", color: "#e8ecf0", border: "1px solid #24303b", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}>
