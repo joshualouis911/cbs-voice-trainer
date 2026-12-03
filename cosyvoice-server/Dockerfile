@@ -17,11 +17,11 @@ RUN git clone --recursive https://github.com/FunAudioLLM/CosyVoice.git /opt/Cosy
 
 WORKDIR /opt/CosyVoice
 # openai-whisper (in CosyVoice's requirements) builds from source and its setup.py
-# imports pkg_resources, which setuptools removed in v81. PIP_CONSTRAINT also applies
-# inside pip's isolated build environments, so this pins setuptools there too.
-RUN echo "setuptools<81" > /tmp/pip-constraints.txt \
-    && export PIP_CONSTRAINT=/tmp/pip-constraints.txt \
-    && python3 -m pip install --upgrade pip "setuptools<81" wheel \
+# imports pkg_resources, which setuptools removed in v81. Current pip doesn't apply
+# constraints inside its isolated build environment, so build that one package
+# without isolation against setuptools<81, then install the rest.
+RUN python3 -m pip install --upgrade pip "setuptools<81" wheel \
+    && python3 -m pip install --no-build-isolation --no-deps "$(grep -iE '^openai-whisper' requirements.txt)" \
     && python3 -m pip install -r requirements.txt \
     && python3 -m pip install fastapi "uvicorn[standard]" "faster-whisper==1.1.0" huggingface_hub
 
