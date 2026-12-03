@@ -44,9 +44,29 @@ BARGE_IN_FRAMES = 4                 # consecutive VAD-positive frames (~32ms eac
                                     # confirm a real interruption, not echo/cough (~128ms)
 TTS_SEND_CHUNK = 8192               # bytes per binary frame: 4096 int16 @24k â‰ˆ 170ms
 MAX_CLAUSE_CHARS = 180             # force a flush on long run-ons lacking sentence punctuation
+# TTS chunking: a short opener ("Yeah,") followed by a long sentence leaves a gap while the
+# long one is generated. Merge short pieces into the next and split long ones at a comma.
+TTS_MIN_CHUNK_CHARS = int(os.getenv("TTS_MIN_CHUNK_CHARS", "30"))   # 0 disables merging
+TTS_MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "110"))
+TTS_FIRST_CHUNK_CHARS = int(os.getenv("TTS_FIRST_CHUNK_CHARS", "60"))  # start speaking sooner
+# Each chunk may be at most this many times longer than the one before it, so it is
+# ready before that one finishes playing (roughly 1 / real-time factor per engine).
+COSY_STREAM = os.getenv("COSY_STREAM", "1") == "1"   # stream CosyVoice audio as it is generated
+TTS_RAMP = {"chatterbox": float(os.getenv("TTS_RAMP_CHATTERBOX", "2.0")),
+            "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "3.0" if COSY_STREAM else "1.35")),
+            "elevenlabs": float(os.getenv("TTS_RAMP_ELEVENLABS", "3.0")),
+            "polly": float(os.getenv("TTS_RAMP_POLLY", "3.0")),
+            "deepgram": float(os.getenv("TTS_RAMP_DEEPGRAM", "1.3")),
+            "qwen": float(os.getenv("TTS_RAMP_QWEN", "1.6"))}
+TTS_LOOKAHEAD_S = float(os.getenv("TTS_LOOKAHEAD_S", "1.5"))         # max wait for the next piece
 
 # Cached prepared voice conditionals (fork-dependent; see _voice_kwargs)
 VOICE_CONDS: dict = {}
+DEFAULT_CONDS = None   # Chatterbox built-in voice, captured before any voice is prepared
+import threading
+CHATTERBOX_LOCK = threading.Lock()   # model.conds is shared state: set + generate atomically
+CHATTERBOX_AUTOCAST = os.getenv("CHATTERBOX_AUTOCAST", "0") == "1"   # fp16 measured slower (RTF .52 vs .38)
+CUDNN_BENCHMARK = os.getenv("CUDNN_BENCHMARK", "0") == "1"           # variable-length inputs re-tune every call
 
 # STT filters
 BACKCHANNEL = {
@@ -130,19 +150,46 @@ def prepare_voice_conditionals() -> None:
     the first real turn still isn't cold."""
     if chatterbox_model is None:
         return
+    global DEFAULT_CONDS
+    DEFAULT_CONDS = getattr(chatterbox_model, "conds", None)
     prep = getattr(chatterbox_model, "prepare_conditionals", None)
     for key, path in VOICE_REFERENCES.items():
         if not path.exists():
             continue
         try:
             if callable(prep):
-                VOICE_CONDS[key] = prep(str(path))
-                logger.info("[Voices] cached conditionals: %s", key)
+                ret = prep(str(path))
+                cond = ret if ret is not None else getattr(chatterbox_model, "conds", None)
+                if cond is not None:
+                    VOICE_CONDS[key] = cond
+                    logger.info("[Voices] cached conditionals: %s", key)
+                else:
+                    logger.warning("[Voices] no conditionals for %s; will use audio_prompt_path", key)
             else:
                 _ = chatterbox_model.generate(text="warm up", audio_prompt_path=str(path))
                 logger.info("[Voices] warmed voice path: %s", key)
         except Exception as e:
             logger.warning("[Voices] conditionals prep failed for %s: %s", key, e)
+
+
+def chatterbox_generate(text: str, voice_key: str | None = None):
+    """Generate with the voice's cached conditionals (no reference re-encode).
+    Falls back to audio_prompt_path for voices without cached conds. Turbo ignores
+    exaggeration/cfg_weight, so they are not passed."""
+    cond = VOICE_CONDS.get(voice_key) if voice_key else None
+    ref = VOICE_REFERENCES.get(voice_key) if voice_key else None
+    kwargs = {"text": text}
+    with CHATTERBOX_LOCK:
+        if cond is not None:
+            chatterbox_model.conds = cond
+        elif ref is not None and ref.exists():
+            kwargs["audio_prompt_path"] = str(ref)
+        elif DEFAULT_CONDS is not None:
+            chatterbox_model.conds = DEFAULT_CONDS
+        if DEVICE == "cuda" and CHATTERBOX_AUTOCAST:
+            with torch.autocast("cuda", dtype=torch.float16):
+                return chatterbox_model.generate(**kwargs)
+        return chatterbox_model.generate(**kwargs)
 
 
 def _voice_kwargs(session) -> dict:
@@ -176,6 +223,9 @@ class VoiceSession:
     emotion: dict = field(default_factory=lambda: {"exaggeration": 0.5, "cfg_weight": 0.5})
     tone: str = "neutral"
     tts_engine: str = "chatterbox"
+    eleven_voice_id: str = ""
+    polly_voice: str = ""
+    deepgram_voice: str = ""
     conversation: list[dict[str, Any]] = field(default_factory=list)
     audio_buffer: bytearray = field(default_factory=bytearray)
     vad_buffer: bytearray = field(default_factory=bytearray)
@@ -215,9 +265,10 @@ def load_models() -> None:
     # Optimise for faster inference
     if DEVICE == "cuda":
         try:
-            torch.backends.cudnn.benchmark = True
-            torch.set_float32_matmul_precision('medium')
-            logger.info("CUDA optimisations enabled.")
+            torch.backends.cudnn.benchmark = CUDNN_BENCHMARK
+            if CUDNN_BENCHMARK:
+                torch.set_float32_matmul_precision('medium')
+            logger.info("CUDA flags: cudnn.benchmark=%s autocast=%s", CUDNN_BENCHMARK, CHATTERBOX_AUTOCAST)
         except Exception as e:
             logger.warning("CUDA optimisation failed: %s", e)
     logger.info("Chatterbox-Turbo loaded.")
@@ -261,6 +312,9 @@ async def health() -> dict[str, Any]:
         },
         "tts_engines": available_engines(),
         "default_tts_engine": DEFAULT_TTS_ENGINE,
+        "elevenlabs_voices": ELEVEN_VOICES,
+        "polly_voices": POLLY_VOICES,
+        "deepgram_voices": DG_VOICES,
         "voices": list(VOICE_REFERENCES.keys()),
     }
 
@@ -319,6 +373,9 @@ async def get_config() -> dict[str, Any]:
         "voices": list(VOICE_REFERENCES.keys()),
         "emotionMap": EMOTION_MAP,
         "ttsEngines": available_engines(),
+        "elevenlabsVoices": ELEVEN_VOICES,
+        "pollyVoices": POLLY_VOICES,
+        "deepgramVoices": DG_VOICES,
         "defaultTtsEngine": DEFAULT_TTS_ENGINE,
     }
 
@@ -355,6 +412,9 @@ async def narrate(request: dict):
     text = request.get("text", "")
     voice_key = normalize_voice_key(request.get("voiceKey", "british_male"))
     engine = normalize_engine(request.get("ttsEngine"))
+    eleven_vid = eleven_voice(request.get("elevenVoiceId"))
+    polly_vid = polly_voice(request.get("pollyVoiceId"))
+    dg_vid = deepgram_voice(request.get("deepgramVoiceId"))
 
     if not text:
         raise HTTPException(status_code=400, detail="No text provided")
@@ -403,10 +463,33 @@ async def narrate(request: dict):
                     wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
                 except Exception as e:
                     logger.warning("[Narrate] CosyVoice failed, using Chatterbox: %s", e)
+            if engine == "qwen":
+                try:
+                    pcm = await asyncio.to_thread(qwen_synth, sentence, voice_key)
+                    wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                except Exception as e:
+                    logger.warning("[Narrate] Qwen3-TTS failed, using Chatterbox: %s", e)
+            if engine == "deepgram":
+                try:
+                    pcm = await asyncio.to_thread(deepgram_synth, sentence, dg_vid, "calm")
+                    wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                except Exception as e:
+                    logger.warning("[Narrate] Deepgram failed, using Chatterbox: %s", e)
+            if engine == "polly":
+                try:
+                    pcm = await asyncio.to_thread(polly_synth, sentence, polly_vid)
+                    wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                except Exception as e:
+                    logger.warning("[Narrate] Polly failed, using Chatterbox: %s", e)
+            if engine == "elevenlabs":
+                try:
+                    pcm = await asyncio.to_thread(elevenlabs_synth, sentence, eleven_vid, "calm")
+                    wav = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                except Exception as e:
+                    logger.warning("[Narrate] ElevenLabs failed, using Chatterbox: %s", e)
             if wav is None:
-                generate_kwargs = {"text": sentence, **generate_kwargs_base}
                 wav = await loop.run_in_executor(
-                    None, lambda gk=generate_kwargs: chatterbox_model.generate(**gk)
+                    None, lambda s=sentence: chatterbox_generate(s, voice_key if voice_ref else None)
                 )
 
             if isinstance(wav, torch.Tensor):
@@ -463,6 +546,9 @@ async def voice_session(ws: WebSocket) -> None:
         session.emotion = EMOTION_MAP.get(tone, {"exaggeration": 0.5, "cfg_weight": 0.5})
         session.tone = tone
         session.tts_engine = normalize_engine(config.get("ttsEngine"))
+        session.eleven_voice_id = eleven_voice(config.get("elevenVoiceId"))
+        session.polly_voice = polly_voice(config.get("pollyVoiceId"))
+        session.deepgram_voice = deepgram_voice(config.get("deepgramVoiceId"))
         first_message = config.get("firstMessage", "")
 
         tone_priming = {
@@ -510,12 +596,24 @@ async def voice_session(ws: WebSocket) -> None:
                     await process_audio_chunk(ws, session, pcm_bytes)
             elif "bytes" in data:
                 await process_audio_chunk(ws, session, data["bytes"])
+            elif data.get("type") == "websocket.disconnect":
+                logger.info("[Session] Client disconnected")
+                break
 
     except WebSocketDisconnect:
         logger.info("[Session] Client disconnected")
     except Exception as e:
         logger.error("[Session] Error: %s", e, exc_info=True)
     finally:
+        # Stop any reply still being generated: nobody will hear it, and it would hold
+        # the GPU while the feedback narration for this call is being made.
+        session.cancel_event.set()
+        task = session.tts_task
+        if task and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+            logger.info("[Session] stopped in-progress reply")
         logger.info("[Session] Closed")
 
 
@@ -561,6 +659,25 @@ def _split_sentences(text: str) -> list[str]:
     tail = _clean(buf).strip()
     if tail:
         out.append(tail)
+    return out
+
+
+def _split_long(text: str, max_chars: int = TTS_MAX_CHUNK_CHARS) -> list[str]:
+    """Split text longer than max_chars at the last comma/semicolon/dash before the limit
+    (or a space), so no chunk takes much longer to generate than the previous one plays."""
+    out: list[str] = []
+    text = text.strip()
+    while max_chars > 0 and len(text) > max_chars:
+        cut = max(text.rfind(",", 0, max_chars), text.rfind(";", 0, max_chars),
+                  text.rfind(" - ", 0, max_chars), text.rfind("\u2014", 0, max_chars))
+        if cut < 20:
+            cut = text.rfind(" ", 0, max_chars)
+        if cut < 20:
+            break
+        out.append(text[: cut + 1].strip())
+        text = text[cut + 1:].strip()
+    if text:
+        out.append(text)
     return out
 
 
@@ -621,8 +738,283 @@ def cosyvoice_available() -> bool:
     return _cosy_ok["ok"]
 
 
+# ── ElevenLabs (cloud TTS; caller text leaves AWS - see README) ──
+ELEVEN_BASE = os.getenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io").rstrip("/")
+ELEVEN_MODEL = os.getenv("ELEVENLABS_MODEL", "eleven_flash_v2_5")
+ELEVEN_KEY_PARAM = os.getenv("ELEVENLABS_KEY_PARAM", "/cms-voice/elevenlabs/api-key")
+# Voices from the Voice-trainer-Restored agent/.env. Override with ELEVENLABS_VOICES (JSON list).
+ELEVEN_VOICES = json.loads(os.getenv("ELEVENLABS_VOICES", "") or json.dumps([
+    {"id": "FERQr24sHirleCqZetlA", "name": "Agent voice (Voice-trainer-Restored)"},
+    {"id": "lUTamkMw7gOzZbFIwmq4", "name": "James - British male"},
+    {"id": "oW8bn5YtBB89X2nJ0DT9", "name": "Verity - British female"},
+    {"id": "NHRgOEwqx5WZNClv5sat", "name": "Chelsea - American female"},
+]))
+ELEVEN_DEFAULT_VOICE = os.getenv("ELEVENLABS_DEFAULT_VOICE", ELEVEN_VOICES[0]["id"] if ELEVEN_VOICES else "")
+# Flash/Turbo models take no tone instruction; lower stability = more expressive delivery.
+ELEVEN_TONE_STABILITY = {"neutral": 0.5, "calm": 0.65, "nervous": 0.35, "confused": 0.4, "frustrated": 0.35,
+                         "angry": 0.3, "upset": 0.3, "demanding": 0.4, "distressed": 0.25}
+_eleven = {"key": None, "t": 0.0}
+
+
+def eleven_key():
+    """API key from env or SSM SecureString; failures are retried at most once a minute."""
+    if _eleven["key"]:
+        return _eleven["key"]
+    if os.getenv("ELEVENLABS_API_KEY"):
+        _eleven["key"] = os.environ["ELEVENLABS_API_KEY"].strip()
+        return _eleven["key"]
+    if time.time() - _eleven["t"] < 60:
+        return None
+    _eleven["t"] = time.time()
+    try:
+        ssm = boto3.client("ssm", region_name=AWS_REGION)
+        _eleven["key"] = ssm.get_parameter(Name=ELEVEN_KEY_PARAM, WithDecryption=True)["Parameter"]["Value"].strip()
+        logger.info("[TTS] ElevenLabs key loaded from SSM %s", ELEVEN_KEY_PARAM)
+    except Exception as e:
+        logger.info("[TTS] ElevenLabs unavailable (no key at %s): %s", ELEVEN_KEY_PARAM, type(e).__name__)
+    return _eleven["key"]
+
+
+def eleven_voice(voice_id: str | None) -> str:
+    v = (voice_id or "").strip()
+    return v if re.fullmatch(r"[A-Za-z0-9]{10,40}", v) else ELEVEN_DEFAULT_VOICE
+
+
+def elevenlabs_synth(text: str, voice_id: str | None, tone: str | None) -> bytes:
+    """Blocking ElevenLabs TTS; returns int16 PCM mono at SAMPLE_RATE_OUT (24 kHz)."""
+    key = eleven_key()
+    if not key:
+        raise RuntimeError("ElevenLabs API key not configured")
+    vid = eleven_voice(voice_id)
+    body = json.dumps({
+        "text": text,
+        "model_id": ELEVEN_MODEL,
+        "voice_settings": {"stability": ELEVEN_TONE_STABILITY.get((tone or "neutral").lower(), 0.5),
+                           "similarity_boost": 0.8, "speed": 1.0},
+    }).encode()
+    url = f"{ELEVEN_BASE}/v1/text-to-speech/{vid}?output_format=pcm_{SAMPLE_RATE_OUT}"
+    req = _urlreq.Request(url, data=body, method="POST",
+                          headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/pcm"})
+    with _urlreq.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+# ── Amazon Polly (stays in AWS_REGION) ──
+# "Voice:engine" ids. Generative is the most natural; neural is the fallback per voice.
+POLLY_VOICES = json.loads(os.getenv("POLLY_VOICES", "") or json.dumps([
+    {"id": "Amy:generative", "name": "Amy - British female (generative)"},
+    {"id": "Brian:generative", "name": "Brian - British male (generative)"},
+    {"id": "Arthur:neural", "name": "Arthur - British male (neural)"},
+    {"id": "Emma:neural", "name": "Emma - British female (neural)"},
+    {"id": "Niamh:generative", "name": "Niamh - Irish female (generative)"},
+]))
+POLLY_DEFAULT_VOICE = os.getenv("POLLY_DEFAULT_VOICE", POLLY_VOICES[0]["id"] if POLLY_VOICES else "Amy:generative")
+_POLLY_IDS = {v["id"] for v in POLLY_VOICES}
+_polly = {"client": None, "ok": None, "t": 0.0}
+
+
+def polly_client():
+    if _polly["client"] is None:
+        _polly["client"] = boto3.client("polly", region_name=AWS_REGION)
+    return _polly["client"]
+
+
+def polly_available() -> bool:
+    """One cheap DescribeVoices call, re-checked every 5 minutes."""
+    if _polly["ok"] is None or time.time() - _polly["t"] > 300:
+        _polly["t"] = time.time()
+        try:
+            polly_client().describe_voices(LanguageCode="en-GB")
+            _polly["ok"] = True
+        except Exception as e:
+            logger.info("[TTS] Polly unavailable: %s", type(e).__name__)
+            _polly["ok"] = False
+    return bool(_polly["ok"])
+
+
+def polly_voice(voice: str | None) -> str:
+    v = (voice or "").strip()
+    return v if v in _POLLY_IDS else POLLY_DEFAULT_VOICE
+
+
+def polly_synth(text: str, voice: str | None, tone: str | None = None) -> bytes:
+    """Blocking Polly TTS -> int16 PCM mono at SAMPLE_RATE_OUT. Polly PCM is 16 kHz max,
+    so it is resampled to 24 kHz. Polly voices take no tone instruction."""
+    vid, _, engine = polly_voice(voice).partition(":")
+    resp = polly_client().synthesize_speech(Text=text, VoiceId=vid, Engine=engine or "neural",
+                                            OutputFormat="pcm", SampleRate="16000")
+    pcm16 = resp["AudioStream"].read()
+    x = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+    if SAMPLE_RATE_OUT != 16000 and x.size:
+        try:
+            import torchaudio
+            y = torchaudio.functional.resample(torch.from_numpy(x).unsqueeze(0), 16000, SAMPLE_RATE_OUT)[0].numpy()
+        except Exception:
+            n = int(round(x.size * SAMPLE_RATE_OUT / 16000))
+            y = np.interp(np.linspace(0, x.size - 1, n), np.arange(x.size), x).astype(np.float32)
+        x = y
+    return (np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes()
+
+
+# ── Deepgram Flux TTS (cloud; EU endpoint by default) ──
+DG_BASE = os.getenv("DEEPGRAM_BASE_URL", "https://api.eu.deepgram.com").rstrip("/")
+DG_PATH = os.getenv("DEEPGRAM_SPEAK_PATH", "/v2/speak")
+DG_KEY_PARAM = os.getenv("DEEPGRAM_KEY_PARAM", "/cms-voice/deepgram/api-key")
+DG_VOICES = json.loads(os.getenv("DEEPGRAM_VOICES", "") or json.dumps([
+    {"id": "flux-gemma-en", "name": "Gemma - British female, young"},
+    {"id": "flux-colin-en", "name": "Colin - British male, adult"},
+    {"id": "flux-kit-en", "name": "Kit - British male, young adult"},
+    {"id": "flux-sean-en", "name": "Sean - British male, mature"},
+    {"id": "flux-conor-en", "name": "Conor - British male, mature"},
+    {"id": "flux-jack-en", "name": "Jack - British male, adult"},
+    {"id": "flux-rufus-en", "name": "Rufus - British male, adult"},
+    {"id": "flux-tanner-en", "name": "Tanner - British male, adult"},
+    {"id": "flux-maeve-en", "name": "Maeve - Irish female, adult"},
+]))
+DG_DEFAULT_VOICE = os.getenv("DEEPGRAM_DEFAULT_VOICE", DG_VOICES[0]["id"] if DG_VOICES else "flux-gemma-en")
+_DG_IDS = {v["id"] for v in DG_VOICES}
+# Flux 'expressivity' (beta): -2 calm .. 2 animated.
+DG_TONE_EXPRESSIVITY = {"neutral": 0, "calm": -1, "nervous": 1, "confused": 1, "frustrated": 2,
+                        "angry": 2, "upset": 1, "demanding": 1, "distressed": 1}
+_dg = {"key": None, "t": 0.0, "expr_ok": True}
+
+
+def deepgram_key():
+    if _dg["key"]:
+        return _dg["key"]
+    if os.getenv("DEEPGRAM_API_KEY"):
+        _dg["key"] = os.environ["DEEPGRAM_API_KEY"].strip()
+        return _dg["key"]
+    if time.time() - _dg["t"] < 60:
+        return None
+    _dg["t"] = time.time()
+    try:
+        ssm = boto3.client("ssm", region_name=AWS_REGION)
+        _dg["key"] = ssm.get_parameter(Name=DG_KEY_PARAM, WithDecryption=True)["Parameter"]["Value"].strip()
+        logger.info("[TTS] Deepgram key loaded from SSM %s", DG_KEY_PARAM)
+    except Exception as e:
+        logger.info("[TTS] Deepgram unavailable (no key at %s): %s", DG_KEY_PARAM, type(e).__name__)
+    return _dg["key"]
+
+
+def deepgram_voice(voice: str | None) -> str:
+    v = (voice or "").strip()
+    return v if v in _DG_IDS else DG_DEFAULT_VOICE
+
+
+def _wav_payload(b: bytes) -> bytes:
+    """Strip a WAV header if present (streamed WAVs may carry a placeholder data size)."""
+    if b[:4] == b"RIFF":
+        i = b.find(b"data", 12)
+        if i != -1:
+            return b[i + 8:]
+    return b
+
+
+def deepgram_synth(text: str, voice: str | None, tone: str | None = None) -> bytes:
+    """Blocking Deepgram Flux TTS -> int16 PCM mono at SAMPLE_RATE_OUT."""
+    key = deepgram_key()
+    if not key:
+        raise RuntimeError("Deepgram API key not configured")
+    base_q = f"model={deepgram_voice(voice)}&encoding=linear16&sample_rate={SAMPLE_RATE_OUT}&container=wav"
+    expr = DG_TONE_EXPRESSIVITY.get((tone or "neutral").lower(), 0)
+    body = json.dumps({"text": text}).encode()
+    hdrs = {"Authorization": f"Token {key}", "Content-Type": "application/json"}
+    tries = [f"{base_q}&expressivity={expr}", base_q] if (_dg["expr_ok"] and expr) else [base_q]
+    last = None
+    for q in tries:
+        try:
+            req = _urlreq.Request(f"{DG_BASE}{DG_PATH}?{q}", data=body, method="POST", headers=hdrs)
+            with _urlreq.urlopen(req, timeout=30) as r:
+                pcm = _wav_payload(r.read())
+            return pcm[: len(pcm) // 2 * 2]
+        except Exception as e:
+            last = e
+            if "expressivity" in q and getattr(e, "code", None) == 400:
+                _dg["expr_ok"] = False
+                logger.warning("[TTS] Deepgram rejected expressivity; continuing without it")
+                continue
+            raise
+    raise last
+
+
+# ── Qwen3-TTS voice cloning on a SageMaker endpoint (eu-west-2) ──
+QWEN_ENDPOINT = os.getenv("QWEN_TTS_ENDPOINT", "cms-voice-qwen3tts-test")
+QWEN_PROMPT_DIR = os.getenv("QWEN_PROMPT_DIR", "/app/voices/.cosyvoice")
+_qwen = {"client": None, "ok": False, "t": 0.0, "refs": {}, "thread": None, "last_err": ""}
+
+
+def qwen_client():
+    if _qwen["client"] is None:
+        from botocore.config import Config as _BotoConfig
+        _qwen["client"] = boto3.client("sagemaker-runtime", region_name=AWS_REGION,
+                                       config=_BotoConfig(read_timeout=90, connect_timeout=5, retries={"max_attempts": 1}))
+    return _qwen["client"]
+
+
+def _qwen_ref(voice_key: str | None):
+    """(base64 wav, transcript) for a voice, from the CosyVoice prompt cache (<=12 s, 16 kHz)."""
+    import base64, glob
+    keys = [voice_key] if voice_key else []
+    keys += sorted(os.path.basename(f)[:-len(".16k.wav")] for f in glob.glob(os.path.join(QWEN_PROMPT_DIR, "*.16k.wav")))
+    for k in keys:
+        if not k:
+            continue
+        if k in _qwen["refs"]:
+            return _qwen["refs"][k]
+        wav, meta = os.path.join(QWEN_PROMPT_DIR, f"{k}.16k.wav"), os.path.join(QWEN_PROMPT_DIR, f"{k}.json")
+        if os.path.exists(wav) and os.path.exists(meta):
+            ref = (base64.b64encode(open(wav, "rb").read()).decode(), json.load(open(meta)).get("text", ""))
+            _qwen["refs"][k] = ref
+            return ref
+    raise RuntimeError("no Qwen reference clip available")
+
+
+def qwen_synth(text: str, voice_key: str | None) -> bytes:
+    """Blocking Qwen3-TTS clone -> int16 PCM mono at SAMPLE_RATE_OUT."""
+    import io as _io
+    import soundfile as _sf
+    b64, ref_text = _qwen_ref(voice_key)
+    body = {"model": "/opt/ml/model", "input": text, "task_type": "Base", "language": "English",
+            "ref_audio": "data:audio/wav;base64," + b64, "ref_text": ref_text, "response_format": "wav"}
+    r = qwen_client().invoke_endpoint(EndpointName=QWEN_ENDPOINT, ContentType="application/json",
+                                      CustomAttributes="route=/v1/audio/speech", Body=json.dumps(body))
+    x, sr = _sf.read(_io.BytesIO(r["Body"].read()), dtype="float32")
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if sr != SAMPLE_RATE_OUT and x.size:
+        n = int(round(x.size * SAMPLE_RATE_OUT / sr))
+        x = np.interp(np.linspace(0, x.size - 1, n), np.arange(x.size), x).astype(np.float32)
+    return (np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes()
+
+
+def _qwen_watch():
+    """Background probe: marks the endpoint available when it answers (also keeps it warm)."""
+    while True:
+        try:
+            qwen_synth("Hello.", None)
+            if not _qwen["ok"]:
+                logger.info("[TTS] Qwen3-TTS endpoint %s is available", QWEN_ENDPOINT)
+            _qwen["ok"], _qwen["last_err"] = True, ""
+        except Exception as e:
+            if _qwen["ok"] or _qwen["last_err"] != type(e).__name__:
+                logger.info("[TTS] Qwen3-TTS endpoint %s unavailable: %s", QWEN_ENDPOINT, str(e)[:160])
+            _qwen["ok"], _qwen["last_err"] = False, type(e).__name__
+        _qwen["t"] = time.time()
+        time.sleep(300 if _qwen["ok"] else 60)
+
+
+def qwen_available() -> bool:
+    if _qwen["thread"] is None:
+        _qwen["thread"] = threading.Thread(target=_qwen_watch, daemon=True, name="qwen-watch")
+        _qwen["thread"].start()
+    return bool(_qwen["ok"])
+
+
 def available_engines() -> dict:
-    return {"chatterbox": chatterbox_model is not None, "cosyvoice": cosyvoice_available()}
+    return {"chatterbox": chatterbox_model is not None, "cosyvoice": cosyvoice_available(),
+            "elevenlabs": bool(eleven_key()), "polly": polly_available(),
+            "deepgram": bool(deepgram_key()), "qwen": qwen_available()}
 
 
 def normalize_engine(engine) -> str:
@@ -630,7 +1022,19 @@ def normalize_engine(engine) -> str:
     if e == "cosyvoice" and not cosyvoice_available():
         logger.warning("[TTS] CosyVoice requested but unavailable - using Chatterbox")
         return "chatterbox"
-    return e if e in ("chatterbox", "cosyvoice") else "chatterbox"
+    if e == "elevenlabs" and not eleven_key():
+        logger.warning("[TTS] ElevenLabs requested but no API key - using Chatterbox")
+        return "chatterbox"
+    if e == "polly" and not polly_available():
+        logger.warning("[TTS] Polly requested but unavailable - using Chatterbox")
+        return "chatterbox"
+    if e == "deepgram" and not deepgram_key():
+        logger.warning("[TTS] Deepgram requested but no API key - using Chatterbox")
+        return "chatterbox"
+    if e == "qwen" and not qwen_available():
+        logger.warning("[TTS] Qwen3-TTS requested but endpoint unavailable - using Chatterbox")
+        return "chatterbox"
+    return e if e in ("chatterbox", "cosyvoice", "elevenlabs", "polly", "deepgram", "qwen") else "chatterbox"
 
 
 def cosyvoice_synth(text: str, voice_key: str, tone: str) -> bytes:
@@ -642,6 +1046,22 @@ def cosyvoice_synth(text: str, voice_key: str, tone: str) -> bytes:
         if sr != SAMPLE_RATE_OUT:
             raise RuntimeError(f"CosyVoice sample rate {sr} != {SAMPLE_RATE_OUT}")
         return r.read()
+
+
+def cosyvoice_stream(text: str, voice_key: str, tone: str, put, stop) -> None:
+    """Blocking: read the sidecar's /tts/stream and hand each PCM piece to put(bytes).
+    Stops early when stop() is true (barge-in / session end)."""
+    body = json.dumps({"text": text, "voiceKey": voice_key, "tone": tone}).encode()
+    req = _urlreq.Request(COSYVOICE_URL + "/tts/stream", data=body, headers={"Content-Type": "application/json"})
+    with _urlreq.urlopen(req, timeout=60) as r:
+        sr = int(r.headers.get("X-Sample-Rate", SAMPLE_RATE_OUT))
+        if sr != SAMPLE_RATE_OUT:
+            raise RuntimeError(f"CosyVoice sample rate {sr} != {SAMPLE_RATE_OUT}")
+        while not stop():
+            b = r.read1(16384) if hasattr(r, "read1") else r.read(16384)
+            if not b:
+                break
+            put(b)
 
 
 # per-sentence TTS (autocast INSIDE the worker thread)
@@ -671,6 +1091,34 @@ async def synth_sentence(session: VoiceSession, text: str) -> bytes:
         return chatterbox_model.generate(**kwargs)
 
     def _gen() -> bytes:
+        if session.tts_engine == "qwen":
+            try:
+                pcm = qwen_synth(text, session.voice_key)
+                if pcm:
+                    return pcm
+            except Exception as e:
+                logger.warning("[TTS] Qwen3-TTS failed, falling back to Chatterbox: %s", e)
+        if session.tts_engine == "deepgram":
+            try:
+                pcm = deepgram_synth(text, session.deepgram_voice, session.tone)
+                if pcm:
+                    return pcm
+            except Exception as e:
+                logger.warning("[TTS] Deepgram failed, falling back to Chatterbox: %s", e)
+        if session.tts_engine == "polly":
+            try:
+                pcm = polly_synth(text, session.polly_voice, session.tone)
+                if pcm:
+                    return pcm
+            except Exception as e:
+                logger.warning("[TTS] Polly failed, falling back to Chatterbox: %s", e)
+        if session.tts_engine == "elevenlabs":
+            try:
+                pcm = elevenlabs_synth(text, session.eleven_voice_id, session.tone)
+                if pcm:
+                    return pcm
+            except Exception as e:
+                logger.warning("[TTS] ElevenLabs failed, falling back to Chatterbox: %s", e)
         if session.tts_engine == "cosyvoice":
             try:
                 pcm = cosyvoice_synth(text, session.voice_key, session.tone)
@@ -678,31 +1126,13 @@ async def synth_sentence(session: VoiceSession, text: str) -> bytes:
                     return pcm
             except Exception as e:
                 logger.warning("[TTS] CosyVoice failed, falling back to Chatterbox: %s", e)
-        emo = session.emotion if isinstance(session.emotion, dict) else {}
-        exaggeration = emo.get("exaggeration", 0.5)
-        cfg_weight = emo.get("cfg_weight", 0.5)
-        emo_kwargs = {"exaggeration": exaggeration, "cfg_weight": cfg_weight}
-
-        ref = VOICE_REFERENCES.get(session.voice_key)
-        path_kwargs = {"audio_prompt_path": str(ref)} if (ref and ref.exists()) else {}
-        cond = VOICE_CONDS.get(session.voice_key)
-
-        # Ordered fallbacks: cached conditionals (fork-specific, may not exist) â†’
-        # audio_prompt_path (what the original working code used) â†’ default voice.
-        attempts = []
-        if cond is not None:
-            attempts.append({"text": text, "conditionals": cond, **emo_kwargs})
-        attempts.append({"text": text, **path_kwargs, **emo_kwargs})
-        attempts.append({"text": text, **path_kwargs})   # drop emotion if the fork rejects it
-        attempts.append({"text": text})                   # last resort
-
         last_err = None
-        for kwargs in attempts:
+        for vk in (session.voice_key, None):   # session voice, then built-in voice
             try:
-                return _to_bytes(_run_generate(kwargs))
+                return _to_bytes(chatterbox_generate(text, vk))
             except Exception as e:
                 last_err = e
-                logger.warning("[TTS] generate failed with keys %s: %s", list(kwargs), e)
+                logger.warning("[TTS] chatterbox generate failed (voice %s): %s", vk, e)
         logger.error("[TTS] ALL generate attempts failed: %s", last_err)
         return b""
 
@@ -721,6 +1151,8 @@ async def llm_sentence_producer(session: VoiceSession, queue: "asyncio.Queue") -
 
     def _run() -> None:
         buf = ""
+        t_req = time.time()
+        first_tok = first_sent = None
         try:
             resp = bedrock_client.converse_stream(
                 modelId=LLM_MODEL_ID,
@@ -733,13 +1165,21 @@ async def llm_sentence_producer(session: VoiceSession, queue: "asyncio.Queue") -
                 delta = event.get("contentBlockDelta", {}).get("delta", {}).get("text")
                 if not delta:
                     continue
+                if first_tok is None:
+                    first_tok = time.time()
+                    logger.info("[TIMING] LLM first token: %.0fms", (first_tok - t_req) * 1000)
                 buf += delta
                 while True:
                     sentence, buf = _pop_sentence(buf)
                     if sentence is None:
                         break
                     if sentence:
+                        if first_sent is None:
+                            first_sent = time.time()
+                            logger.info("[TIMING] LLM first sentence: %.0fms (%d chars)",
+                                        (first_sent - t_req) * 1000, len(sentence))
                         loop.call_soon_threadsafe(queue.put_nowait, sentence)
+            logger.info("[TIMING] LLM complete: %.0fms", (time.time() - t_req) * 1000)
             tail = _clean(buf).strip()
             if tail and not session.cancel_event.is_set():
                 loop.call_soon_threadsafe(queue.put_nowait, tail)
@@ -765,18 +1205,37 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
 
     parts: list[str] = []
     first_audio_at = None
+    play_end = None              # when the browser should finish playing what's been sent
+    gaps_ms: list[int] = []      # estimated silence before each chunk after the first
 
     async def _speak_one(sentence: str) -> bool:
         """Synth one sentence and stream it. Returns False if barged mid-way."""
-        nonlocal first_audio_at
+        nonlocal first_audio_at, play_end
         parts.append(sentence)
         await safe_send_json(ws, {"type": "transcript_delta", "role": "ASSISTANT", "text": sentence})
+        t_syn = time.time()
+        if session.tts_engine == "cosyvoice" and COSY_STREAM:
+            streamed = await _speak_streamed(sentence, t_syn)
+            if streamed is not None:
+                return streamed
+            logger.warning("[TTS] CosyVoice stream failed before any audio; using whole-sentence path")
         pcm = await synth_sentence(session, sentence)
+        syn_ms = (time.time() - t_syn) * 1000
         if session.cancel_event.is_set():
             return False
         if not pcm:
             logger.warning("[TTS] empty audio for sentence, skipping: %r", sentence[:60])
             return True  # keep the turn going rather than streaming silence
+        now = time.time()
+        dur = len(pcm) / (SAMPLE_RATE_OUT * 2)
+        gap_note = ""
+        if play_end is not None:
+            gap = max(0.0, now - play_end) * 1000
+            gaps_ms.append(int(gap))
+            gap_note = f", silence before it ~{gap:.0f}ms"
+        play_end = max(now, play_end or now) + dur
+        logger.info("[TIMING] tts %s: %d chars -> %.2fs audio in %.0fms%s",
+                    session.tts_engine, len(sentence), dur, syn_ms, gap_note)
         if first_audio_at is None:
             first_audio_at = time.time()
             logger.info("[TIMING] time-to-first-audio: %.0fms", (first_audio_at - t0) * 1000)
@@ -786,12 +1245,122 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
             await safe_send_bytes(ws, pcm[i:i + TTS_SEND_CHUNK])
         return True
 
+    async def _speak_streamed(sentence: str, t_syn: float):
+        """Stream one CosyVoice sentence. Returns True/False like _speak_one, or None if the
+        stream failed before any audio was sent (caller then uses the whole-sentence path)."""
+        nonlocal first_audio_at, play_end
+        text = sanitize_for_tts(sentence)
+        if not text:
+            return True
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+        stop_flag = {"stop": False}
+
+        def _put(b):
+            loop.call_soon_threadsafe(q.put_nowait, b)
+
+        def _worker():
+            try:
+                cosyvoice_stream(text, session.voice_key, session.tone, _put,
+                                 lambda: stop_flag["stop"] or session.cancel_event.is_set())
+                _put(None)
+            except Exception as e:
+                _put(e)
+
+        task = asyncio.create_task(asyncio.to_thread(_worker))
+        sent = 0
+        carry = b""
+        first_ms = None
+        stutter = 0.0
+        gap_first = None
+        try:
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    if sent == 0:
+                        logger.warning("[TTS] CosyVoice stream error: %s", item)
+                        return None
+                    logger.warning("[TTS] CosyVoice stream broke mid-sentence: %s", item)
+                    break
+                if session.cancel_event.is_set():
+                    stop_flag["stop"] = True
+                    return False
+                data = carry + item
+                cut = len(data) - (len(data) % 2)
+                data, carry = data[:cut], data[cut:]
+                if not data:
+                    continue
+                now = time.time()
+                dur = len(data) / (SAMPLE_RATE_OUT * 2)
+                if sent == 0:
+                    first_ms = (now - t_syn) * 1000
+                    if play_end is not None:
+                        gap_first = int(max(0.0, now - play_end) * 1000)
+                        gaps_ms.append(gap_first)
+                    if first_audio_at is None:
+                        first_audio_at = now
+                        logger.info("[TIMING] time-to-first-audio: %.0fms", (first_audio_at - t0) * 1000)
+                elif play_end is not None and now > play_end:
+                    stutter += now - play_end          # buffer ran dry mid-sentence
+                play_end = max(now, play_end or now) + dur
+                for i in range(0, len(data), TTS_SEND_CHUNK):
+                    if session.cancel_event.is_set():
+                        stop_flag["stop"] = True
+                        return False
+                    await safe_send_bytes(ws, data[i:i + TTS_SEND_CHUNK])
+                sent += len(data)
+        finally:
+            stop_flag["stop"] = True
+            if not task.done():
+                task.cancel()
+        if stutter > 0.05:
+            gaps_ms.append(int(stutter * 1000))
+        gap_note = f", silence before it ~{gap_first}ms" if gap_first is not None else ""
+        logger.info("[TIMING] tts cosyvoice(stream): %d chars -> %.2fs audio, first audio in %.0fms, done in %.0fms, mid-sentence stall ~%.0fms%s",
+                    len(sentence), sent / (SAMPLE_RATE_OUT * 2), first_ms or -1, (time.time() - t_syn) * 1000, stutter * 1000, gap_note)
+        if sent == 0:
+            logger.warning("[TTS] empty audio for sentence, skipping: %r", sentence[:60])
+        return True
+
+    async def _next_chunk():
+        """Next piece to speak, merging short pieces with what follows (waiting at most
+        TTS_LOOKAHEAD_S for it). Returns (text or None, producer_finished)."""
+        s = await queue.get()
+        if s is None:
+            return None, True
+        while len(s) < TTS_MIN_CHUNK_CHARS and not session.cancel_event.is_set():
+            try:
+                nxt = await asyncio.wait_for(queue.get(), timeout=TTS_LOOKAHEAD_S)
+            except asyncio.TimeoutError:
+                break
+            if nxt is None:
+                return s, True
+            s = f"{s} {nxt}"
+        return s, False
+
     try:
-        while True:
-            sentence = await queue.get()
+        finished = False
+        while not finished:
+            sentence, finished = await _next_chunk()
             if sentence is None or session.cancel_event.is_set():
                 break
-            if not await _speak_one(sentence):
+            barged = False
+            rest = sentence
+            while rest:
+                if not parts:
+                    cap = TTS_FIRST_CHUNK_CHARS
+                else:
+                    ramp = TTS_RAMP.get(session.tts_engine, 2.0)
+                    cap = max(TTS_FIRST_CHUNK_CHARS, int(len(parts[-1]) * ramp))
+                cap = min(cap, TTS_MAX_CHUNK_CHARS) if TTS_MAX_CHUNK_CHARS > 0 else cap
+                pieces = _split_long(rest, cap)
+                piece, rest = pieces[0], " ".join(pieces[1:])
+                if session.cancel_event.is_set() or not await _speak_one(piece):
+                    barged = True
+                    break
+            if barged:
                 break
         # Producer finished with nothing usable â†’ speak the fallback if provided.
         if not parts and fallback and not session.cancel_event.is_set():
@@ -805,6 +1374,9 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await producer
 
+        if gaps_ms:
+            logger.info("[TIMING] turn: %d chunks, total silence ~%dms (max %dms)",
+                        len(parts), sum(gaps_ms), max(gaps_ms))
         full = _clean(" ".join(parts)).strip()
         if full:
             session.conversation.append({"role": "assistant", "content": [{"text": full}]})
