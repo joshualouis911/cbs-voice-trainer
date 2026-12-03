@@ -51,8 +51,9 @@ TTS_MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "110"))
 TTS_FIRST_CHUNK_CHARS = int(os.getenv("TTS_FIRST_CHUNK_CHARS", "60"))  # start speaking sooner
 # Each chunk may be at most this many times longer than the one before it, so it is
 # ready before that one finishes playing (roughly 1 / real-time factor per engine).
+COSY_STREAM = os.getenv("COSY_STREAM", "1") == "1"   # stream CosyVoice audio as it is generated
 TTS_RAMP = {"chatterbox": float(os.getenv("TTS_RAMP_CHATTERBOX", "2.0")),
-            "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "1.35")),
+            "cosyvoice": float(os.getenv("TTS_RAMP_COSYVOICE", "3.0" if COSY_STREAM else "1.35")),
             "elevenlabs": float(os.getenv("TTS_RAMP_ELEVENLABS", "3.0")),
             "polly": float(os.getenv("TTS_RAMP_POLLY", "3.0")),
             "deepgram": float(os.getenv("TTS_RAMP_DEEPGRAM", "1.3")),
@@ -1047,6 +1048,22 @@ def cosyvoice_synth(text: str, voice_key: str, tone: str) -> bytes:
         return r.read()
 
 
+def cosyvoice_stream(text: str, voice_key: str, tone: str, put, stop) -> None:
+    """Blocking: read the sidecar's /tts/stream and hand each PCM piece to put(bytes).
+    Stops early when stop() is true (barge-in / session end)."""
+    body = json.dumps({"text": text, "voiceKey": voice_key, "tone": tone}).encode()
+    req = _urlreq.Request(COSYVOICE_URL + "/tts/stream", data=body, headers={"Content-Type": "application/json"})
+    with _urlreq.urlopen(req, timeout=60) as r:
+        sr = int(r.headers.get("X-Sample-Rate", SAMPLE_RATE_OUT))
+        if sr != SAMPLE_RATE_OUT:
+            raise RuntimeError(f"CosyVoice sample rate {sr} != {SAMPLE_RATE_OUT}")
+        while not stop():
+            b = r.read1(16384) if hasattr(r, "read1") else r.read(16384)
+            if not b:
+                break
+            put(b)
+
+
 # per-sentence TTS (autocast INSIDE the worker thread)
 async def synth_sentence(session: VoiceSession, text: str) -> bytes:
     loop = asyncio.get_running_loop()
@@ -1197,6 +1214,11 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
         parts.append(sentence)
         await safe_send_json(ws, {"type": "transcript_delta", "role": "ASSISTANT", "text": sentence})
         t_syn = time.time()
+        if session.tts_engine == "cosyvoice" and COSY_STREAM:
+            streamed = await _speak_streamed(sentence, t_syn)
+            if streamed is not None:
+                return streamed
+            logger.warning("[TTS] CosyVoice stream failed before any audio; using whole-sentence path")
         pcm = await synth_sentence(session, sentence)
         syn_ms = (time.time() - t_syn) * 1000
         if session.cancel_event.is_set():
@@ -1221,6 +1243,85 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
             if session.cancel_event.is_set():
                 return False
             await safe_send_bytes(ws, pcm[i:i + TTS_SEND_CHUNK])
+        return True
+
+    async def _speak_streamed(sentence: str, t_syn: float):
+        """Stream one CosyVoice sentence. Returns True/False like _speak_one, or None if the
+        stream failed before any audio was sent (caller then uses the whole-sentence path)."""
+        nonlocal first_audio_at, play_end
+        text = sanitize_for_tts(sentence)
+        if not text:
+            return True
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+        stop_flag = {"stop": False}
+
+        def _put(b):
+            loop.call_soon_threadsafe(q.put_nowait, b)
+
+        def _worker():
+            try:
+                cosyvoice_stream(text, session.voice_key, session.tone, _put,
+                                 lambda: stop_flag["stop"] or session.cancel_event.is_set())
+                _put(None)
+            except Exception as e:
+                _put(e)
+
+        task = asyncio.create_task(asyncio.to_thread(_worker))
+        sent = 0
+        carry = b""
+        first_ms = None
+        stutter = 0.0
+        gap_first = None
+        try:
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    if sent == 0:
+                        logger.warning("[TTS] CosyVoice stream error: %s", item)
+                        return None
+                    logger.warning("[TTS] CosyVoice stream broke mid-sentence: %s", item)
+                    break
+                if session.cancel_event.is_set():
+                    stop_flag["stop"] = True
+                    return False
+                data = carry + item
+                cut = len(data) - (len(data) % 2)
+                data, carry = data[:cut], data[cut:]
+                if not data:
+                    continue
+                now = time.time()
+                dur = len(data) / (SAMPLE_RATE_OUT * 2)
+                if sent == 0:
+                    first_ms = (now - t_syn) * 1000
+                    if play_end is not None:
+                        gap_first = int(max(0.0, now - play_end) * 1000)
+                        gaps_ms.append(gap_first)
+                    if first_audio_at is None:
+                        first_audio_at = now
+                        logger.info("[TIMING] time-to-first-audio: %.0fms", (first_audio_at - t0) * 1000)
+                elif play_end is not None and now > play_end:
+                    stutter += now - play_end          # buffer ran dry mid-sentence
+                play_end = max(now, play_end or now) + dur
+                for i in range(0, len(data), TTS_SEND_CHUNK):
+                    if session.cancel_event.is_set():
+                        stop_flag["stop"] = True
+                        return False
+                    await safe_send_bytes(ws, data[i:i + TTS_SEND_CHUNK])
+                sent += len(data)
+        finally:
+            stop_flag["stop"] = True
+            if not task.done():
+                task.cancel()
+        if stutter > 0.05:
+            gaps_ms.append(int(stutter * 1000))
+        gap_note = f", silence before it ~{gap_first}ms" if gap_first is not None else ""
+        logger.info("[TIMING] tts cosyvoice(stream): %d chars -> %.2fs audio, first audio in %.0fms, done in %.0fms, mid-sentence stall ~%.0fms%s",
+                    len(sentence), sent / (SAMPLE_RATE_OUT * 2), first_ms or -1, (time.time() - t_syn) * 1000, stutter * 1000, gap_note)
+        if sent == 0:
+            logger.warning("[TTS] empty audio for sentence, skipping: %r", sentence[:60])
         return True
 
     async def _next_chunk():

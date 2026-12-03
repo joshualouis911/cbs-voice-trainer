@@ -26,7 +26,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import torchaudio  # noqa: E402
 from fastapi import FastAPI, HTTPException  # noqa: E402
-from fastapi.responses import Response  # noqa: E402
+from fastapi.responses import Response, StreamingResponse  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [cosyvoice] %(message)s")
@@ -258,6 +258,40 @@ def health() -> dict:
         "tones": sorted(TONE_INSTRUCT),
         "prompt_cache": len(_prompt_cache) if PROMPT_CACHE else "off",
     }
+
+
+@app.post("/tts/stream")
+def tts_stream(req: TTSRequest):
+    """Same as /tts but streams int16 PCM chunks as CosyVoice produces them, so playback
+    can start long before the whole sentence is generated."""
+    if model is None:
+        raise HTTPException(503, "model loading")
+    text = (req.text or "").strip()
+    if not text:
+        return Response(b"", media_type="application/octet-stream")
+    key, v = _resolve_voice(req.voiceKey)
+    instruct = TONE_INSTRUCT.get((req.tone or "neutral").lower())
+
+    def gen():
+        t, first, n = time.time(), None, 0
+        with gen_lock, torch.inference_mode():
+            base = _prompt_inputs(v, key, instruct)
+            fe = model.frontend
+            for seg in fe.text_normalize(text, split=True, text_frontend=True):
+                tok, tok_len = fe._extract_text_token(seg)
+                for out in model.model.tts(**base, text=tok, text_len=tok_len, stream=True, speed=SPEED):
+                    x = out["tts_speech"]
+                    if model_sr != OUT_SR:
+                        x = torchaudio.functional.resample(x, model_sr, OUT_SR)
+                    b = (x.squeeze(0).float().clamp(-1, 1).cpu().numpy() * 32767).astype(np.int16).tobytes()
+                    if first is None:
+                        first = time.time() - t
+                    n += len(b)
+                    yield b
+        log.info("[tts-stream] %d chars voice=%s tone=%s -> %.2fs audio, first chunk %.0f ms, total %.0f ms",
+                 len(text), key, req.tone, n / 2 / OUT_SR, (first or 0) * 1000, (time.time() - t) * 1000)
+
+    return StreamingResponse(gen(), media_type="application/octet-stream", headers={"X-Sample-Rate": str(OUT_SR)})
 
 
 @app.post("/tts")
