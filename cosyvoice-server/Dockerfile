@@ -25,6 +25,11 @@ RUN python3 -m pip install --upgrade pip "setuptools<81" wheel \
     && python3 -m pip install -r requirements.txt \
     && python3 -m pip install fastapi "uvicorn[standard]" "faster-whisper==1.1.0" huggingface_hub
 
+# DeepSpeed (training only) runs `nvcc -V` on import, and transformers imports it
+# automatically; the runtime base image has no nvcc, so model loading crashed.
+# Inference doesn't use DeepSpeed, so remove it.
+RUN python3 -m pip uninstall -y deepspeed
+
 WORKDIR /app
 COPY server.py /app/server.py
 
