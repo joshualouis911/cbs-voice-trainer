@@ -50,6 +50,7 @@ STT_ENGINES = ("whisper", "transcribe")
 TRANSCRIBE_REGION = os.getenv("TRANSCRIBE_REGION", "eu-west-2")
 TRANSCRIBE_LANG = os.getenv("TRANSCRIBE_LANG", "en-GB")
 TRANSCRIBE_TIMEOUT_S = float(os.getenv("TRANSCRIBE_TIMEOUT_S", "6"))
+TRANSCRIBE_TAIL_MS = int(os.getenv("TRANSCRIBE_TAIL_MS", "500"))  # silence sent before closing the stream
 TRANSCRIBE_PREROLL_BYTES = int(os.getenv("TRANSCRIBE_PREROLL_BYTES", "16000"))  # 0.5 s before speech
 try:
     import importlib.util as _ilu
@@ -670,16 +671,32 @@ def _clean(text: str) -> str:
     return text.replace("*", "").replace("#", "").replace("- ", "")
 
 
+# A clause break the TTS can be split at. A comma or semicolon only counts when a space
+# follows it, so "£1,250" or "4,500" is never cut in two (and a comma at the very end of a
+# streaming buffer, whose next character hasn't arrived yet, isn't taken either).
+_CLAUSE_BREAK = re.compile(r"[,;](?=\s)|\s-\s|—")
+
+
+def _last_break(text: str, limit: int) -> int:
+    """Index of the last clause break that starts before `limit`, or -1."""
+    cut = -1
+    for m in _CLAUSE_BREAK.finditer(text):
+        if m.start() >= limit:
+            break
+        cut = m.start()
+    return cut
+
+
 def _pop_sentence(buf: str, max_chars: int = MAX_CLAUSE_CHARS):
     """Return (sentence, remainder) if a complete unit is available, else (None, buf)."""
     m = _SENT_END.search(buf)
     if m:
         end = m.end()
         return _clean(buf[:end]).strip(), buf[end:]
-    # No sentence punctuation yet but the clause is long â€” flush at a comma/space so
+    # No sentence punctuation yet but the clause is long: flush at a comma/space so
     # a single run-on sentence doesn't stall first-audio.
     if len(buf) >= max_chars:
-        cut = buf.rfind(",", 0, max_chars)
+        cut = _last_break(buf, max_chars)
         if cut == -1:
             cut = buf.rfind(" ", 0, max_chars)
         if cut > 20:
@@ -707,8 +724,7 @@ def _split_long(text: str, max_chars: int = TTS_MAX_CHUNK_CHARS) -> list[str]:
     out: list[str] = []
     text = text.strip()
     while max_chars > 0 and len(text) > max_chars:
-        cut = max(text.rfind(",", 0, max_chars), text.rfind(";", 0, max_chars),
-                  text.rfind(" - ", 0, max_chars), text.rfind("\u2014", 0, max_chars))
+        cut = _last_break(text, max_chars)
         if cut < 20:
             cut = text.rfind(" ", 0, max_chars)
         if cut < 20:
@@ -759,13 +775,16 @@ class TranscribeLive:
         client = TranscribeStreamingClient(region=TRANSCRIBE_REGION)
         stream = await client.start_stream_transcription(
             language_code=TRANSCRIBE_LANG, media_sample_rate_hz=SAMPLE_RATE_IN, media_encoding="pcm")
-        finals: list = []
+        # Latest text per result, in the order results began. A partial is replaced by its
+        # final when one arrives; one that never finalises (often the last word, when the
+        # stream closes) is still kept instead of being dropped.
+        results: dict = {}
 
         class _Handler(TranscriptResultStreamHandler):
             async def handle_transcript_event(self, event):
                 for res in event.transcript.results:
-                    if not res.is_partial and res.alternatives:
-                        finals.append(res.alternatives[0].transcript)
+                    if res.alternatives:
+                        results[res.result_id] = res.alternatives[0].transcript
 
         async def feed():
             while True:
@@ -774,10 +793,13 @@ class TranscribeLive:
                     break
                 for i in range(0, len(pcm), 3200):        # 100 ms audio events
                     await stream.input_stream.send_audio_event(audio_chunk=pcm[i:i + 3200])
+            # A little trailing silence lets Transcribe settle the last word before the end.
+            for _ in range(TRANSCRIBE_TAIL_MS // 100):
+                await stream.input_stream.send_audio_event(audio_chunk=b"\x00" * 3200)
             await stream.input_stream.end_stream()
 
         await asyncio.gather(feed(), _Handler(stream.output_stream).handle_events())
-        return " ".join(finals).strip()
+        return " ".join(t.strip() for t in results.values() if t.strip())
 
 
 async def run_stt(session, audio_bytes: bytes, live) -> tuple:
