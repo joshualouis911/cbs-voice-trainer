@@ -458,7 +458,7 @@ async def narrate(request: dict):
         voice_ref = None
 
     logger.info("[Narrate] Generating: %s... (voice: %s)", text[:50], voice_key)
-    text = speakable_numbers(text)
+    text = speakable_numbers(soften_dashes(text))
 
     try:
         import re
@@ -827,7 +827,9 @@ _STAGE_PATTERNS = [
 # Leading "stage direction:" or "stage direction —" before the actual speech,
 # e.g. "pauses, voice slightly steadier but still anxious Right, um, thanks"
 _LEADING_DIRECTION = re.compile(
-    r"^\s*[a-z][a-z ,'-]{0,80}?(?:\s[—–-]\s|:\s|\.\.\.\s|\s{2,})", re.IGNORECASE
+    # Case-sensitive on purpose: narration starts lower-case ("pauses, ..."); real speech
+    # such as "Thank you for your help - I ..." starts with a capital and must be kept.
+    r"^\s*[a-z][a-z ,'-]{0,80}?(?:\s[—–-]\s|:\s|\.\.\.\s|\s{2,})"
 )
 
 # ── Speakable numbers: years and dates read the British way ──
@@ -902,16 +904,77 @@ def _num_date(m) -> str:
     return f"the {_ordinal(d)} of {_MONTHS[mo - 1]}, {year_words(year)}"
 
 
+# ── Amounts read out in words ──
+# Engines misread figures such as "£1,250" ("one, two fifty", "£150"), so pound amounts and
+# comma-grouped numbers are written out the British way before any engine sees them.
+def _hundreds(n: int) -> str:
+    h, r = divmod(n, 100)
+    if not h:
+        return _two(r)
+    return f"{_ONES[h]} hundred" + (f" and {_two(r)}" if r else "")
+
+
+def number_words(n: int) -> str:
+    if n == 0:
+        return "zero"
+    parts = []
+    for size, name in ((10**9, "billion"), (10**6, "million"), (1000, "thousand")):
+        q, n = divmod(n, size)
+        if q:
+            parts.append(f"{number_words(q)} {name}")
+    if n:
+        parts.append(("and " if parts and n < 100 else "") + _hundreds(n))
+    return " ".join(parts)
+
+
+_SCALE = {"k": "thousand", "thousand": "thousand", "m": "million", "million": "million",
+          "bn": "billion", "billion": "billion"}
+_MONEY_RE = re.compile(
+    r"£\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?![\d,]\d)"
+    r"(?:\s?(k|m|bn|thousand|million|billion)\b)?", re.IGNORECASE)
+_GROUPED_RE = re.compile(r"(?<![\d.,£])(\d{1,3}(?:,\d{3})+)(?![\d,]|\.\d)")
+
+
+def _money(m) -> str:
+    whole = int(m.group(1).replace(",", ""))
+    frac, scale = m.group(2), m.group(3)
+    if scale:   # £2.5m -> two point five million pounds
+        head = number_words(whole) + (" point " + " ".join(_ONES[int(d)] for d in frac) if frac else "")
+        return f"{head} {_SCALE[scale.lower()]} pounds"
+    pence = int((frac or "0")[:2].ljust(2, "0"))
+    if whole == 0 and pence:
+        return f"{number_words(pence)} pence"
+    out = f"{number_words(whole)} pound" + ("" if whole == 1 else "s")
+    return out + (f" and {number_words(pence)} pence" if pence else "")
+
+
 def speakable_numbers(text: str) -> str:
     if not any(c.isdigit() for c in text):
         return text
+    text = _MONEY_RE.sub(_money, text)
     text = _NUM_DATE_RE.sub(_num_date, text)
     text = _DAY_MONTH_RE.sub(lambda m: f"{m.group(1) or 'the'} {_ordinal(int(m.group(2)))} of {_month(m.group(3))}"
                              if 1 <= int(m.group(2)) <= 31 else m.group(0), text)
     text = _MONTH_DAY_RE.sub(lambda m: f"{_month(m.group(1))} the {_ordinal(int(m.group(2)))}"
                              if 1 <= int(m.group(2)) <= 31 else m.group(0), text)
     text = _DECADE_RE.sub(_decade, text)
-    return _YEAR_RE.sub(lambda m: year_words(int(m.group(1))), text)
+    text = _YEAR_RE.sub(lambda m: year_words(int(m.group(1))), text)
+    return _GROUPED_RE.sub(lambda m: number_words(int(m.group(1).replace(",", ""))), text)
+
+
+# Spaced dashes become commas: CosyVoice in particular skips words next to an en/em dash.
+# Hyphenated words ("ex-partner") are left alone; a dash between numbers reads as "to".
+_NUM_RANGE_RE = re.compile(r"(?<=\d)\s*[–—]\s*(?=\d)")
+_DASH_RE = re.compile(r"\s*[–—]\s*|\s+-\s+")
+
+
+def soften_dashes(text: str) -> str:
+    if not any(c in text for c in "–—-"):
+        return text
+    text = _NUM_RANGE_RE.sub(" to ", text)
+    text = _DASH_RE.sub(", ", text)
+    text = re.sub(r",\s*([,.!?;:])", r"\1", text)      # no ", ." left behind
+    return re.sub(r"^\s*,\s*|\s*,\s*$", "", text)
 
 
 def sanitize_for_tts(text: str) -> str:
@@ -921,7 +984,7 @@ def sanitize_for_tts(text: str) -> str:
     m = _LEADING_DIRECTION.match(text)
     if m and text[m.end():m.end()+1].isupper():
         text = text[m.end():]
-    text = speakable_numbers(text)
+    text = speakable_numbers(soften_dashes(text))
     return re.sub(r"\s{2,}", " ", text).strip()
 
 # ── TTS engine selection (Chatterbox in-process, CosyVoice 3 via sidecar) ──
