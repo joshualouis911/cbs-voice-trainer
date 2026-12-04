@@ -1,4 +1,4 @@
-# CMS Voice – TTS Product Selection Decision Log
+# CBS Voice – TTS Product Selection Decision Log
 
 As of 4 December 2026 · Author: Joshua Louis
 
@@ -8,7 +8,7 @@ Chatterbox-Turbo stays the default caller voice, with CosyVoice 3 for emotionall
 
 ## Purpose and scope
 
-This log records which text-to-speech (TTS) products the CMS Voice call-training simulator uses for the simulated caller, and why. It covers the caller's voice only: speech-to-text (Whisper large-v3) and the reply model (Claude Haiku 4.5 on Amazon Bedrock) are out of scope.
+This log records which text-to-speech (TTS) products the CBS Voice call-training simulator uses for the simulated caller, and why. It covers the caller's voice only: speech-to-text (Whisper large-v3) and the reply model (Claude Haiku 4.5 on Amazon Bedrock) are out of scope.
 
 - **Environment:** GPU host cms-voice-gpu-dl (g5.2xlarge, NVIDIA A10G) in AWS eu-west-2 (London).
 - **Evidence:** timing logs from live test calls on 3 December 2026 (12:49 to 21:00), plus follow-up CosyVoice streaming tests that evening and a Qwen3-TTS re-test on 4 December.
