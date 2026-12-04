@@ -1,7 +1,7 @@
 FROM cms-voice-gpu:latest
 COPY pyshim /pyshim
 ENV PYTHONPATH=/pyshim
-RUN pip install --no-cache-dir "numpy<2" "ml_dtypes==0.4.1" "onnx==1.16.2" "setuptools<81" && \
+RUN pip install --no-cache-dir "numpy<2" "ml_dtypes==0.4.1" "onnx==1.16.2" "setuptools<81" "amazon-transcribe==0.6.4" && \
     python3 -c "import numpy, ml_dtypes, onnx; print('OK', numpy.__version__, ml_dtypes.__version__, onnx.__version__)"
 RUN mkdir -p /root/.cache/torch/hub && \
     echo "snakers4_silero-vad" >> /root/.cache/torch/hub/trusted_list && \
