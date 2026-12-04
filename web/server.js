@@ -307,7 +307,7 @@ wss.on('connection', (clientWs) => {
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`
   ┌─────────────────────────────────────────────────┐
-  │  CMS Voice Training v5 — Open Source             │
+  │  CBS Voice Training v5 — Open Source             │
   │  http://0.0.0.0:${String(PORT).padEnd(33)}│
   │  Voice:  Chatterbox-Turbo + Whisper              │
   │  GPU:    ${GPU_SERVER_URL.padEnd(39)}│

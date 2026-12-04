@@ -37,6 +37,19 @@ VOICES_DIR = Path(os.getenv("VOICES_DIR", "./voices"))
 AWS_REGION = os.getenv("AWS_REGION", "eu-west-2")
 LLM_MODEL_ID = os.getenv("LLM_MODEL_ID", "eu.anthropic.claude-haiku-4-5-20251001-v1:0")
 MIN_AUDIO_BYTES = int(os.getenv("MIN_AUDIO_BYTES", "12000"))
+# Speech-to-text engine, chosen per session: Whisper on the GPU (default) or Amazon Transcribe
+# streaming in London. Transcribe hears the caseworker while they speak, so only the last
+# moment of speech is left to process when they stop.
+STT_ENGINES = ("whisper", "transcribe")
+TRANSCRIBE_REGION = os.getenv("TRANSCRIBE_REGION", "eu-west-2")
+TRANSCRIBE_LANG = os.getenv("TRANSCRIBE_LANG", "en-GB")
+TRANSCRIBE_TIMEOUT_S = float(os.getenv("TRANSCRIBE_TIMEOUT_S", "6"))
+TRANSCRIBE_PREROLL_BYTES = int(os.getenv("TRANSCRIBE_PREROLL_BYTES", "16000"))  # 0.5 s before speech
+try:
+    import importlib.util as _ilu
+    TRANSCRIBE_OK = _ilu.find_spec("amazon_transcribe") is not None
+except Exception:
+    TRANSCRIBE_OK = False
 AI_COOLDOWN_MS = int(os.getenv("AI_COOLDOWN_MS", "200"))
 
 #Streaming pipeline constants
@@ -229,6 +242,8 @@ class VoiceSession:
     emotion: dict = field(default_factory=lambda: {"exaggeration": 0.5, "cfg_weight": 0.5})
     tone: str = "neutral"
     tts_engine: str = "chatterbox"
+    stt_engine: str = "whisper"
+    tx_live: object = None               # TranscribeLive for the utterance being spoken
     eleven_voice_id: str = ""
     polly_voice: str = ""
     deepgram_voice: str = ""
@@ -319,6 +334,7 @@ async def health() -> dict[str, Any]:
             "vad": "silero-vad",
         },
         "tts_engines": available_engines(),
+        "stt_engines": {"whisper": True, "transcribe": TRANSCRIBE_OK},
         "default_tts_engine": DEFAULT_TTS_ENGINE,
         "elevenlabs_voices": ELEVEN_VOICES,
         "polly_voices": POLLY_VOICES,
@@ -555,6 +571,8 @@ async def voice_session(ws: WebSocket) -> None:
         session.emotion = EMOTION_MAP.get(tone, {"exaggeration": 0.5, "cfg_weight": 0.5})
         session.tone = tone
         session.tts_engine = normalize_engine(config.get("ttsEngine"))
+        stt = (config.get("sttEngine") or "whisper").lower()
+        session.stt_engine = stt if stt in STT_ENGINES and (stt != "transcribe" or TRANSCRIBE_OK) else "whisper"
         session.eleven_voice_id = eleven_voice(config.get("elevenVoiceId"))
         session.polly_voice = polly_voice(config.get("pollyVoiceId"))
         session.deepgram_voice = deepgram_voice(config.get("deepgramVoiceId"))
@@ -579,7 +597,7 @@ async def voice_session(ws: WebSocket) -> None:
             {"role": "assistant", "content": [{"text": priming}]},
         ]
 
-        logger.info("[Session] Voice: %s, Tone: %s, Emotion: %s, TTS: %s", session.voice_key, tone, session.emotion, session.tts_engine)
+        logger.info("[Session] Voice: %s, Tone: %s, Emotion: %s, TTS: %s, STT: %s", session.voice_key, tone, session.emotion, session.tts_engine, session.stt_engine)
         await safe_send_json(ws, {"type": "session_started"})
         await generate_opening(ws, session, config)
 
@@ -617,6 +635,9 @@ async def voice_session(ws: WebSocket) -> None:
         # Stop any reply still being generated: nobody will hear it, and it would hold
         # the GPU while the feedback narration for this call is being made.
         session.cancel_event.set()
+        if session.tx_live:
+            session.tx_live.cancel()
+            session.tx_live = None
         task = session.tts_task
         if task and not task.done():
             task.cancel()
@@ -700,6 +721,68 @@ def transcribe(audio_bytes: bytes) -> str:
         condition_on_previous_text=False,  # avoid cross-chunk hallucination drift
     )
     return " ".join(seg.text for seg in segments).strip()
+
+
+class TranscribeLive:
+    """Streams one utterance to Amazon Transcribe (eu-west-2, en-GB) while it is spoken.
+    push() audio as it arrives; finish() ends the stream and returns the final text."""
+
+    def __init__(self, preroll: bytes = b""):
+        self.q: asyncio.Queue = asyncio.Queue()
+        if preroll:
+            self.q.put_nowait(bytes(preroll))
+        self.task = asyncio.create_task(self._run())
+
+    def push(self, pcm: bytes) -> None:
+        if not self.task.done():
+            self.q.put_nowait(bytes(pcm))
+
+    async def finish(self) -> str:
+        self.q.put_nowait(None)
+        return await asyncio.wait_for(self.task, TRANSCRIBE_TIMEOUT_S)
+
+    def cancel(self) -> None:
+        self.task.cancel()
+
+    async def _run(self) -> str:
+        from amazon_transcribe.client import TranscribeStreamingClient
+        from amazon_transcribe.handlers import TranscriptResultStreamHandler
+        client = TranscribeStreamingClient(region=TRANSCRIBE_REGION)
+        stream = await client.start_stream_transcription(
+            language_code=TRANSCRIBE_LANG, media_sample_rate_hz=SAMPLE_RATE_IN, media_encoding="pcm")
+        finals: list = []
+
+        class _Handler(TranscriptResultStreamHandler):
+            async def handle_transcript_event(self, event):
+                for res in event.transcript.results:
+                    if not res.is_partial and res.alternatives:
+                        finals.append(res.alternatives[0].transcript)
+
+        async def feed():
+            while True:
+                pcm = await self.q.get()
+                if pcm is None:
+                    break
+                for i in range(0, len(pcm), 3200):        # 100 ms audio events
+                    await stream.input_stream.send_audio_event(audio_chunk=pcm[i:i + 3200])
+            await stream.input_stream.end_stream()
+
+        await asyncio.gather(feed(), _Handler(stream.output_stream).handle_events())
+        return " ".join(finals).strip()
+
+
+async def run_stt(session, audio_bytes: bytes, live) -> tuple:
+    """(text, engine used). Transcribe falls back to Whisper for the turn on any error."""
+    if session.stt_engine == "transcribe" and TRANSCRIBE_OK:
+        try:
+            if live is None:                                   # not streamed: send it now
+                live = TranscribeLive(audio_bytes)
+            return await live.finish(), "transcribe"
+        except Exception as e:
+            logger.warning("[STT] Transcribe failed (%s: %s); using Whisper for this turn", type(e).__name__, e)
+    elif live is not None:
+        live.cancel()
+    return await asyncio.to_thread(transcribe, audio_bytes), "whisper"
 
 import re
 
@@ -1565,10 +1648,12 @@ def _is_echo(user_text: str, ai_text: str) -> bool:
     return m.size >= max(2, 0.6 * len(u))
 
 
-async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: bytes) -> None:
+async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: bytes, live=None) -> None:
     """STT + filtering, then kick off the streaming speak as a background task.
     Returns immediately so the receive loop keeps reading mic audio (enables barge-in)."""
     if session.processing:
+        if live is not None:
+            live.cancel()
         return
     session.processing = True
     session.cancel_event.clear()
@@ -1576,8 +1661,8 @@ async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: b
     loop = asyncio.get_running_loop()
 
     try:
-        user_text = await loop.run_in_executor(None, transcribe, audio_bytes)
-        logger.info("[TIMING] STT %.0fms -> %r", (time.time() - t0) * 1000, user_text[:60])
+        user_text, stt_used = await run_stt(session, audio_bytes, live)
+        logger.info("[TIMING] STT %.0fms -> %r (%s)", (time.time() - t0) * 1000, user_text[:60], stt_used)
 
         cleaned = user_text.lower().strip().rstrip(".!?,")
         if (not user_text) or cleaned in BACKCHANNEL or cleaned in HALLUCINATIONS or len(cleaned) < 3:
@@ -1619,6 +1704,8 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
     session.vad_buffer.extend(pcm_bytes)
     if not audible:
         session.audio_buffer.extend(pcm_bytes)
+        if session.tx_live is not None:
+            session.tx_live.push(pcm_bytes)
 
     vad_chunk = 1024  # bytes = 512 samples @16k = 32ms (Silero canonical window)
     while len(session.vad_buffer) >= vad_chunk:
@@ -1643,6 +1730,8 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
                     await trigger_barge_in(ws, session)
                     # Begin capturing the interrupting utterance right away.
                     session.audio_buffer = bytearray(chunk)
+                    if session.stt_engine == "transcribe" and TRANSCRIBE_OK and session.tx_live is None:
+                        session.tx_live = TranscribeLive(chunk)
                     session.speech_started = True
                     session.is_speaking = True
                     session.silence_start = 0.0
@@ -1653,6 +1742,10 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
 
         # ---- listening: normal endpointing ----
         if speaking_now:
+            if (not session.speech_started and session.stt_engine == "transcribe"
+                    and TRANSCRIBE_OK and session.tx_live is None):
+                # Start streaming now, with a little audio from just before speech began.
+                session.tx_live = TranscribeLive(bytes(session.audio_buffer[-TRANSCRIBE_PREROLL_BYTES:]))
             session.speech_started = True
             session.silence_start = 0.0
             if not session.is_speaking:
@@ -1667,9 +1760,12 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
                 buf = bytes(session.audio_buffer)
                 session.audio_buffer = bytearray()
                 session.silence_start = 0.0
+                live, session.tx_live = session.tx_live, None
                 await safe_send_json(ws, {"type": "vad", "speaking": False})
                 if len(buf) > MIN_AUDIO_BYTES:
-                    await process_utterance(ws, session, buf)
+                    await process_utterance(ws, session, buf, live)
+                elif live is not None:
+                    live.cancel()
 
 
 if __name__ == "__main__":
