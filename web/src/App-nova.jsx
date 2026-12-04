@@ -458,7 +458,7 @@ RULES:
         <div style={{ marginBottom:40 }}>
           <div style={{ display:"flex", alignItems:"center", gap:10, marginBottom:6 }}>
             <div style={{ width:8, height:8, borderRadius:"50%", background:"#4da3ff", boxShadow:"0 0 12px #4da3ff" }} />
-            <span style={{ fontSize:11, letterSpacing:2, textTransform:"uppercase", color:"#4da3ff" }}>CMS AI Factory</span>
+            <span style={{ fontSize:11, letterSpacing:2, textTransform:"uppercase", color:"#4da3ff" }}>CBS AI Factory</span>
           </div>
           <h1 style={{ fontSize:28, fontWeight:700, color:"#e8ecf0", margin:0 }}>Voice training simulator</h1>
           <p style={{ fontSize:14, color:"#5e6d7a", marginTop:8, lineHeight:1.6 }}>Real-time voice training with AI-driven Siebel navigation. The system watches the conversation and guides you to the right screens automatically.</p>

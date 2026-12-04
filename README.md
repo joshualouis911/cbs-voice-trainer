@@ -1,4 +1,4 @@
-# CMS Voice Trainer (open-source voice stack)
+# CBS Voice Trainer (open-source voice stack)
 
 Call-training simulator for Child Maintenance Service caseworkers. A caseworker
 takes a simulated phone call from an AI caller with a given persona and tone,
