@@ -40,6 +40,12 @@ MIN_AUDIO_BYTES = int(os.getenv("MIN_AUDIO_BYTES", "12000"))
 # Speech-to-text engine, chosen per session: Whisper on the GPU (default) or Amazon Transcribe
 # streaming in London. Transcribe hears the caseworker while they speak, so only the last
 # moment of speech is left to process when they stop.
+# Turn-taking: after a short phrase ("Yeah, sure."), people often pause and carry on, so wait
+# longer before treating it as the end of their turn. And if they carry on within the first
+# seconds of the caller's reply, treat it as the same turn rather than an interruption.
+SHORT_UTTERANCE_MS = int(os.getenv("SHORT_UTTERANCE_MS", "1200"))   # speech shorter than this...
+SILENCE_SHORT_MS = int(os.getenv("SILENCE_SHORT_MS", "1000"))       # ...needs this much silence
+CONTINUATION_WINDOW_S = float(os.getenv("CONTINUATION_WINDOW_S", "3.0"))
 STT_ENGINES = ("whisper", "transcribe")
 TRANSCRIBE_REGION = os.getenv("TRANSCRIBE_REGION", "eu-west-2")
 TRANSCRIBE_LANG = os.getenv("TRANSCRIBE_LANG", "en-GB")
@@ -244,6 +250,9 @@ class VoiceSession:
     tts_engine: str = "chatterbox"
     stt_engine: str = "whisper"
     tx_live: object = None               # TranscribeLive for the utterance being spoken
+    speech_frames: int = 0               # VAD-positive frames in the utterance being spoken
+    continuation: bool = False           # caseworker resumed right after the caller started
+    last_user_text: str = ""             # the caseworker's last turn, as sent to the LLM
     eleven_voice_id: str = ""
     polly_voice: str = ""
     deepgram_voice: str = ""
@@ -1575,6 +1584,7 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
         session.speech_started = False
         session.is_speaking = False
         session.silence_start = 0.0
+        session.speech_frames = 0
 
 
 async def stream_response(ws, session, t0, fallback=None) -> None:
@@ -1648,6 +1658,18 @@ def _is_echo(user_text: str, ai_text: str) -> bool:
     return m.size >= max(2, 0.6 * len(u))
 
 
+def _take_back_interrupted_turn(session) -> str:
+    """Remove the caller's cut-off reply and the caseworker turn it answered from the
+    conversation; return that caseworker text ("" if the last exchange isn't that pair)."""
+    conv = session.conversation
+    cut = conv.pop() if conv and conv[-1].get("role") == "assistant" else None
+    if conv and conv[-1].get("role") == "user" and conv[-1]["content"][0]["text"] == session.last_user_text:
+        return conv.pop()["content"][0]["text"]
+    if cut is not None:
+        conv.append(cut)
+    return ""
+
+
 async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: bytes, live=None) -> None:
     """STT + filtering, then kick off the streaming speak as a background task.
     Returns immediately so the receive loop keeps reading mic audio (enables barge-in)."""
@@ -1664,22 +1686,37 @@ async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: b
         user_text, stt_used = await run_stt(session, audio_bytes, live)
         logger.info("[TIMING] STT %.0fms -> %r (%s)", (time.time() - t0) * 1000, user_text[:60], stt_used)
 
+        continuing, session.continuation = session.continuation, False
+
         cleaned = user_text.lower().strip().rstrip(".!?,")
-        if (not user_text) or cleaned in BACKCHANNEL or cleaned in HALLUCINATIONS or len(cleaned) < 3:
+        filtered = (not user_text) or cleaned in BACKCHANNEL or cleaned in HALLUCINATIONS or len(cleaned) < 3
+        if filtered:
             logger.info("[STT] filtered: %r", user_text)
+        else:
+            last_ai = next((m["content"][0]["text"] for m in reversed(session.conversation)
+                            if m.get("role") == "assistant"), "")
+            if last_ai and time.time() - session.playback_until < 8 and _is_echo(user_text, last_ai):
+                logger.info("[STT] filtered echo of the caller's own reply: %r", user_text[:60])
+                filtered = True
+
+        # Carried on talking just after the caller started: drop the cut-off reply and answer
+        # the whole turn. Even a filler ("okay") here means the caller must reply again.
+        prev = _take_back_interrupted_turn(session) if continuing else ""
+        if prev:
+            new = "" if filtered else user_text
+            logger.info("[Turn] continuing interrupted turn: %r + %r", prev[:40], new[:40])
+            user_text = f"{prev} {new}".strip()
+            if new:
+                await safe_send_json(ws, {"type": "transcript", "role": "USER", "text": new})
+        elif filtered:
             session.processing = False
             return
+        else:
+            await safe_send_json(ws, {"type": "transcript", "role": "USER", "text": user_text})
 
-        last_ai = next((m["content"][0]["text"] for m in reversed(session.conversation)
-                        if m.get("role") == "assistant"), "")
-        if last_ai and time.time() - session.playback_until < 8 and _is_echo(user_text, last_ai):
-            logger.info("[STT] filtered echo of the caller's own reply: %r", user_text[:60])
-            session.processing = False
-            return
-
-        await safe_send_json(ws, {"type": "transcript", "role": "USER", "text": user_text})
         await safe_send_json(ws, {"type": "turn_end", "role": "USER"})
         session.conversation.append({"role": "user", "content": [{"text": user_text}]})
+        session.last_user_text = user_text
 
         # Speaking phase runs concurrently; stream_response resets `processing` when done.
         session.tts_task = asyncio.create_task(stream_response(ws, session, t0))
@@ -1696,9 +1733,13 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
     # The caller is audible while generating AND until the browser has played the rest
     # of the reply (plus a margin for network/output latency).
     audible = session.ai_speaking or time.time() < session.playback_until + (AI_COOLDOWN_MS + PLAYBACK_MARGIN_MS) / 1000
-    # STT/LLM in flight but AI not yet audible: ignore mic so the tail of the user's
-    # own utterance doesn't re-trigger capture.
-    if session.processing and not audible:
+    # Reply being generated but not yet heard: the caseworker may simply be carrying on
+    # after a pause. Keep watching, and if they do, drop the pending reply (below).
+    # (ai_speaking is set as soon as the reply starts generating, so key on "no audio yet".)
+    pending = (session.processing and session.tts_task is not None
+               and not session.tts_task.done() and not session.audio_started_at)
+    # Still transcribing the turn: ignore the mic so its trailing silence can't re-trigger.
+    if session.processing and not audible and not pending:
         return
 
     session.vad_buffer.extend(pcm_bytes)
@@ -1719,15 +1760,22 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
             continue
         speaking_now = prob > VAD_THRESHOLD
 
-        # ---- AI is speaking (or its audio is still playing): barge-in path ----
-        if audible:
+        # ---- AI is speaking (or its audio is still playing, or about to): barge-in path ----
+        if audible or pending:
             since = time.time() - session.audio_started_at if session.audio_started_at else 0.0
-            if prob > BARGE_IN_VAD and since * 1000 >= BARGE_IN_GRACE_MS:
+            if prob > BARGE_IN_VAD and (pending or since * 1000 >= BARGE_IN_GRACE_MS):
                 session.barge_frames += 1
                 if session.barge_frames >= BARGE_IN_FRAMES:
-                    logger.info("[BargeIn] %d frames of speech (VAD %.2f) %.1fs into the reply",
-                                session.barge_frames, prob, since)
+                    if pending:
+                        logger.info("[BargeIn] caseworker carried on before the reply was heard")
+                    else:
+                        logger.info("[BargeIn] %d frames of speech (VAD %.2f) %.1fs into the reply",
+                                    session.barge_frames, prob, since)
+                    resumed = pending or (bool(session.audio_started_at) and since < CONTINUATION_WINDOW_S)
                     await trigger_barge_in(ws, session)
+                    audible = pending = False
+                    session.continuation = resumed and bool(session.last_user_text)
+                    session.speech_frames = session.barge_frames
                     # Begin capturing the interrupting utterance right away.
                     session.audio_buffer = bytearray(chunk)
                     if session.stt_engine == "transcribe" and TRANSCRIBE_OK and session.tx_live is None:
@@ -1747,6 +1795,7 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
                 # Start streaming now, with a little audio from just before speech began.
                 session.tx_live = TranscribeLive(bytes(session.audio_buffer[-TRANSCRIBE_PREROLL_BYTES:]))
             session.speech_started = True
+            session.speech_frames += 1
             session.silence_start = 0.0
             if not session.is_speaking:
                 session.is_speaking = True
@@ -1754,7 +1803,9 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
         elif session.speech_started:
             if session.silence_start == 0.0:
                 session.silence_start = time.time()
-            elif (time.time() - session.silence_start) * 1000 > SILENCE_DURATION_MS:
+            elif (time.time() - session.silence_start) * 1000 > (
+                    SILENCE_SHORT_MS if session.speech_frames * 32 < SHORT_UTTERANCE_MS else SILENCE_DURATION_MS):
+                session.speech_frames = 0
                 session.is_speaking = False
                 session.speech_started = False
                 buf = bytes(session.audio_buffer)
