@@ -81,7 +81,12 @@ The cloud voices start fastest but cannot clone a caller or keep data in the AWS
 - **Context:** a fallback is needed if the GPU host or its models are unavailable.
 - **Decision:** Amazon Polly in eu-west-2, as a selectable engine.
 - **Rationale:** stays inside the AWS account in London, needs no keys, and was fast (1.42 s median first audio, no pauses).
-- **Consequences:** no cloning. Testers found its voices too polished to pass as a member of the public on a phone call, so it is not suitable as the default. Neural voices are charged per character ($16 per million in London).
+- **Consequences:** no cloning in use today. Testers found its stock voices too polished to pass as a member of the public on a phone call, so it is not suitable as the default. Neural voices are charged per character ($16 per million in London).
+- **Cloned voice could not be used (tested 4 December):** Polly added voice cloning, invite-only, in November 2026. The account holds one cloned voice, poc-custom-voice-001 (voice ID `vc-3a2a30efe7`), created in eu-west-2 on 3 December from one MP3 recording. Polly reports it as active and generative-only, yet refuses every request to speak with it: "This voice does not support the selected engine: generative".
+    - Tried: every engine, PCM and MP3 output, plain text and SSML, real-time and batch-to-S3 synthesis, from both the AWS connector and the GPU host's own role. All refused the same way.
+    - The requests match AWS's documented example, so the cause looks service-side or a preview-access gap, not our code.
+    - Next step: try Listen on the voice in the Polly console; if that also fails, raise it with the AWS account team, quoting the voice ID and the error.
+    - Limits even once it works: cloned voices speak US English (en-US), not British English, so a British caller would sound American; and Polly has no tone instructions like CosyVoice's.
 
 ### D4: ElevenLabs for demos only
 
@@ -135,6 +140,7 @@ AWS on-demand prices for eu-west-2 (London), estimated on 3 December 2026. Eleve
 - [ ] Data protection impact assessment before ElevenLabs is used beyond demos
 - [ ] Schedule the GPU host to start and stop with office hours
 - [ ] Remove Deepgram from the engine list
+- [ ] Get the Polly cloned voice (`vc-3a2a30efe7`) working: console test, then AWS account team
 
 Revisit these decisions if any of the following happens:
 
