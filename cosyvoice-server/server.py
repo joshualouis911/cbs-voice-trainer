@@ -1,5 +1,5 @@
 """
-CBS Voice Training - CosyVoice 3 TTS sidecar
+CMS Voice Training - CosyVoice 3 TTS sidecar
 Serves Fun-CosyVoice3-0.5B-2512 over HTTP for the GPU voice server.
 
   POST /tts  {"text", "voiceKey", "tone"} -> raw PCM int16 mono @ OUT_SAMPLE_RATE
@@ -63,7 +63,7 @@ TONE_INSTRUCT = {
     "distressed": "Speak in a distressed, tearful and shaky voice.",
 }
 
-app = FastAPI(title="CBS Voice - CosyVoice 3 sidecar")
+app = FastAPI(title="CMS Voice - CosyVoice 3 sidecar")
 model = None
 model_sr = 24000
 gen_lock = threading.Lock()          # one generation at a time on the GPU

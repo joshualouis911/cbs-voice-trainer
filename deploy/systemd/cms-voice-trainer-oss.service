@@ -1,5 +1,5 @@
 [Unit]
-Description=CBS Voice Training (Open Source)
+Description=CMS Voice Training (Open Source)
 After=network.target docker.service
 
 [Service]
