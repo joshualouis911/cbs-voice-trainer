@@ -1,4 +1,4 @@
-# CBS Voice Training — Open Source Voice Pipeline
+# CMS Voice Training — Open Source Voice Pipeline
 ## Deployment Guide
 
 ### Architecture Overview
@@ -50,7 +50,7 @@ Everything else stays identical: scenarios, Siebel UI, evaluation, metrics, admi
   - EC2 g5.xlarge (or larger) instance in eu-west-2
   - IAM role with `bedrock:Converse` permission
   - NVIDIA GPU drivers + Container Toolkit installed
-- Existing CBS Voice Training app running on EC2
+- Existing CMS Voice Training app running on EC2
 - 10-second British male and female voice reference WAV files
 
 ---
@@ -106,7 +106,7 @@ You need 10-second WAV clips of British male and female voices. Options:
 aws polly synthesize-speech \
   --output-format pcm \
   --voice-id Amy \
-  --text "Hello, I'm calling about my Career Based Service case. I've been waiting for a while now and I really need to get this sorted out. Could you help me with this please?" \
+  --text "Hello, I'm calling about my child maintenance case. I've been waiting for a while now and I really need to get this sorted out. Could you help me with this please?" \
   --sample-rate 16000 \
   british_female.wav
 

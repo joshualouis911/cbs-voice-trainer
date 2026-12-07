@@ -1,6 +1,6 @@
 # CBS Voice Trainer (open-source voice stack)
 
-Call-training simulator for Career Based Service caseworkers. A caseworker
+Call-training simulator for Child Maintenance Service caseworkers. A caseworker
 takes a simulated phone call from an AI caller with a given persona and tone,
 while a mock Siebel UI guides them to the right screens. The call is then
 evaluated, with narrated caller feedback.

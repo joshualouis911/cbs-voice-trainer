@@ -7,7 +7,7 @@ import { SiebelHeader, SiebelTabs, SiebelScreenRender } from "./components/Siebe
 const SCENARIOS = [
   { id:"coi", title:"Change of Income", desc:"Parent reports income change", icon:"💷",
     caller:{ name:"David Thompson", tone:"frustrated", voiceKey:"male_british", background:"Paying parent who lost his job 3 weeks ago. Previously earning £32,000/year. Now on Universal Credit. Has 2 children. Wants maintenance recalculated immediately." },
-    caseData:{ ref:"CBS-2024-0847291", payingParent:"David Thompson", receivingParent:"Sarah Thompson", children:["Emily (8)","Jack (5)"], currentIncome:"£32,000", currentMaint:"£61.54/week", status:"Active", lastAction:"Annual review — 14/02/2026", niNumber:"AB 12 34 56 C", dob:"14/03/1987", phone:"07912 345678", address:"14 Oak Lane, Leeds LS6 3PQ", calcBasis:"Gross income", sharedCare:"0 nights", otherChildren:"None", collectionMethod:"Direct Pay", payFreq:"Weekly" },
+    caseData:{ ref:"CMS-2024-0847291", payingParent:"David Thompson", receivingParent:"Sarah Thompson", children:["Emily (8)","Jack (5)"], currentIncome:"£32,000", currentMaint:"£61.54/week", status:"Active", lastAction:"Annual review — 14/02/2026", niNumber:"AB 12 34 56 C", dob:"14/03/1987", phone:"07912 345678", address:"14 Oak Lane, Leeds LS6 3PQ", calcBasis:"Gross income", sharedCare:"0 nights", otherChildren:"None", collectionMethod:"Direct Pay", payFreq:"Weekly" },
     steps:[
       { id:"greet", label:"Verify identity", screen:"case_overview", hint:"Confirm name, DOB, NI number. Check the Case Overview screen.", fields:["ref","pp","ni","dob"] },
       { id:"reason", label:"Establish reason", screen:"case_overview", hint:"Listen for the income change. Note type and date.", fields:["status","last"] },
@@ -19,7 +19,7 @@ const SCENARIOS = [
   },
   { id:"complaint", title:"Complaint Handling", desc:"Receiving parent unhappy with delays", icon:"⚠️",
     caller:{ name:"Maria Santos", tone:"angry", voiceKey:"female_british", background:"Receiving parent, no maintenance for 6 weeks. 1 child, struggling financially. Called twice before. Wants resolution." },
-    caseData:{ ref:"CBS-2024-0612334", payingParent:"James Wilson", receivingParent:"Maria Santos", children:["Lucia (6)"], currentIncome:"£28,500", currentMaint:"£43.85/week", status:"Active — Collect & Pay", lastAction:"Payment missed — 08/04/2026", niNumber:"CD 56 78 90 D", dob:"22/07/1991", phone:"07834 567890", address:"8 Maple Court, Bradford BD1 2HJ", calcBasis:"Gross income", sharedCare:"0", otherChildren:"None", collectionMethod:"Collect & Pay", payFreq:"Weekly", arrears:"£263.10" },
+    caseData:{ ref:"CMS-2024-0612334", payingParent:"James Wilson", receivingParent:"Maria Santos", children:["Lucia (6)"], currentIncome:"£28,500", currentMaint:"£43.85/week", status:"Active — Collect & Pay", lastAction:"Payment missed — 08/04/2026", niNumber:"CD 56 78 90 D", dob:"22/07/1991", phone:"07834 567890", address:"8 Maple Court, Bradford BD1 2HJ", calcBasis:"Gross income", sharedCare:"0", otherChildren:"None", collectionMethod:"Collect & Pay", payFreq:"Weekly", arrears:"£263.10" },
     steps:[
       { id:"greet", label:"Verify & de-escalate", screen:"case_overview", hint:"Verify identity. Acknowledge frustration empathetically.", fields:["ref","rp","ni"] },
       { id:"review", label:"Review payments", screen:"payment_history", hint:"Check payment schedule and missed payments.", fields:["missed","arrears"] },
@@ -29,7 +29,7 @@ const SCENARIOS = [
     ],
   },
   { id:"new_app", title:"New Application", desc:"Parent setting up new case", icon:"📋",
-    caller:{ name:"Priya Sharma", tone:"nervous", voiceKey:"female_young", background:"Recently separated, 1 child (age 3). First time contacting CBS. Needs gentle guidance." },
+    caller:{ name:"Priya Sharma", tone:"nervous", voiceKey:"female_young", background:"Recently separated, 1 child (age 3). First time contacting CMS. Needs gentle guidance." },
     caseData:{ ref:"NEW — Pending", payingParent:"TBC", receivingParent:"Priya Sharma", children:["Arun (3)"], currentIncome:"TBC", currentMaint:"N/A", status:"New application", lastAction:"N/A", niNumber:"EF 78 90 12 E", dob:"05/11/1994", phone:"07756 789012", address:"22 Birch Street, Leeds LS9 7TH", calcBasis:"TBC", sharedCare:"TBC", otherChildren:"TBC", collectionMethod:"TBC", payFreq:"TBC" },
     steps:[
       { id:"greet", label:"Welcome", screen:"case_overview", hint:"Welcome warmly. Explain you'll guide them.", fields:["rp","children"] },
@@ -256,7 +256,7 @@ export default function CMSVoiceTraining() {
   const [callHistory, setCallHistory] = useState([]);
   const [showHistory, setShowHistory] = useState(false);
   const [editingScenario, setEditingScenario] = useState(null);
-  const emptyScenario = { title:"", desc:"", icon:"📞", caller:{ name:"", tone:"neutral", voiceKey:"male_british", background:"" }, caseData:{ ref:"CBS-NEW", payingParent:"", receivingParent:"", children:[], currentIncome:"", currentMaint:"", status:"Active", lastAction:"", niNumber:"", dob:"", phone:"", address:"", calcBasis:"Gross income", sharedCare:"0", otherChildren:"None", collectionMethod:"Direct Pay", payFreq:"Weekly" }, steps:[{ id:"step1", label:"", screen:"case_overview", hint:"", fields:[] }] };
+  const emptyScenario = { title:"", desc:"", icon:"📞", caller:{ name:"", tone:"neutral", voiceKey:"male_british", background:"" }, caseData:{ ref:"CMS-NEW", payingParent:"", receivingParent:"", children:[], currentIncome:"", currentMaint:"", status:"Active", lastAction:"", niNumber:"", dob:"", phone:"", address:"", calcBasis:"Gross income", sharedCare:"0", otherChildren:"None", collectionMethod:"Direct Pay", payFreq:"Weekly" }, steps:[{ id:"step1", label:"", screen:"case_overview", hint:"", fields:[] }] };
   const [form, setForm] = useState(emptyScenario);
   const chatEndRef = useRef(null);
   const classifyTimerRef = useRef(null);
@@ -360,7 +360,7 @@ export default function CMSVoiceTraining() {
 
   const startScenario = (s)=>{ setScenario(s); setPhase("briefing"); setCurrentStep(0); setTranscripts([]); setCurrentScreen(s.steps[0].screen); setHighlightFields(s.steps[0].fields||[]); setGuidance(s.steps[0].hint); };
 
-  const buildSystemPrompt = (sc) => `You are roleplaying as ${sc.caller.name}, calling the UK Career Based Service.
+  const buildSystemPrompt = (sc) => `You are roleplaying as ${sc.caller.name}, calling the UK Child Maintenance Service.
 CALLER: ${sc.caller.name}, tone: ${sc.caller.tone}. ${sc.caller.background}
 CASE: ${JSON.stringify(sc.caseData)}
 RULES:
