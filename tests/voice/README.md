@@ -55,6 +55,44 @@ python3 analyze.py results.jsonl server.log gpu.csv
 
 `transcribe_probe.py` streams one Polly line to Amazon Transcribe in real time and prints every partial and final result. It was used to investigate the dropped last word fixed on 4 December.
 
+`tx_ws_probe.py` transcribes clips in real time with both Transcribe clients (the WebSocket client the server now uses, and the amazon-transcribe SDK) so their text and finish times can be compared.
+
+## Cloned voices (Polly voice cloning)
+
+`clone_eval.py` measures how well a cloned voice works:
+
+- **Likeness:** WavLM speaker similarity between the clone's speech and the speaker's own recordings. It is read against the real speaker compared with themselves (best possible) and stock Polly voices compared with the same recordings (strangers).
+- **Clarity:** word error rate.
+- **Speed:** time to first audio.
+
+```
+python clone_eval.py /tmp/clone_eval us-east-1 josh=vc-e785390338:/tmp/clone_prep/josh_*.wav
+```
+
+## British accent and content (accent_eval.py)
+
+Every voice reads a fixed British test script of 29 lines:
+- accent giveaways (car, water, can't, bath, schedule, route, zed)
+- UK formats (£ amounts, dates, postcodes, NI numbers, 07700 phone numbers)
+- names and places (Keighley, Leicester, Siobhan, Niamh)
+- emotional lines, including bare stage directions that must not be spoken
+
+The script goes through the server's own text clean-up and Polly code, loaded from `/app/server.py`, so it tests exactly what a call sends. For each voice it reports:
+
+- **Content:** word error rate after Whisper's English normaliser, plus leaked directions and US terms heard.
+- **Accent:** a SpeechBrain CommonAccent classifier gives the share of clips labelled England, Scotland or Wales, and the mean probability of UK and of US. Real recordings of cloned speakers are scored too, as a reference.
+- **Likeness:** for clones only, as in `clone_eval.py`.
+
+It also writes a listening-test pack: shuffled, unlabelled clips (6 lines per voice, plus 8-second excerpts of the real speakers) and a separate `answer_key.csv`.
+
+```
+pip install --target /tmp/evalpkgs --no-deps speechbrain hyperpyyaml sentencepiece "ruamel.yaml==0.17.40" "ruamel.yaml.clib==0.2.8"
+python accent_eval.py /tmp/accent_out \
+  --voice "Josh=vc-e785390338:generative:us-east-1@/tmp/clone_prep/josh_*.wav" --voice Amy=Amy:generative
+```
+
+The clips are voice data of real people: keep `/tmp/accent_out` and the listening pack out of Git. Share them from the private eu-west-2 bucket instead.
+
 ## Files
 
 | File | Purpose |
@@ -64,3 +102,6 @@ python3 analyze.py results.jsonl server.log gpu.csv
 | `loadtest.py` | Simultaneous scripted callers per configuration |
 | `analyze.py` | Joins load results with server `[TIMING]` logs and GPU samples |
 | `transcribe_probe.py` | Real-time Transcribe streaming probe |
+| `tx_ws_probe.py` | Transcribe WebSocket client compared with the SDK |
+| `clone_eval.py` | Cloned-voice likeness, clarity and speed |
+| `accent_eval.py` | British accent and content check, and the listening-test pack |

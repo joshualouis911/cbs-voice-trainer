@@ -6,12 +6,15 @@ Whisper Large v3 (STT) + Chatterbox-Turbo (TTS) + Silero VAD (Turn Detection)
 import asyncio
 import base64
 import contextlib
+import copy
 import json
 import logging
 import os
 import re
 import shutil
+import struct
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +49,15 @@ MIN_AUDIO_BYTES = int(os.getenv("MIN_AUDIO_BYTES", "12000"))
 SHORT_UTTERANCE_MS = int(os.getenv("SHORT_UTTERANCE_MS", "1200"))   # speech shorter than this...
 SILENCE_SHORT_MS = int(os.getenv("SILENCE_SHORT_MS", "1000"))       # ...needs this much silence
 CONTINUATION_WINDOW_S = float(os.getenv("CONTINUATION_WINDOW_S", "3.0"))
+# A short unfinished piece ("OK,", "Hello, you") is held, not answered: the rest of the
+# sentence usually follows, and both are answered as one turn.
+FRAGMENT_WORDS = int(os.getenv("FRAGMENT_WORDS", "3"))
+FRAGMENT_WAIT_S = float(os.getenv("FRAGMENT_WAIT_S", "1.2"))        # quiet this long -> answer what we have
+FRAGMENT_MAX_WAIT_S = float(os.getenv("FRAGMENT_MAX_WAIT_S", "6"))  # never hold a turn longer than this
+# If no reply audio has started this long after the turn ended, give up on it and say a
+# short line instead, so a stuck model or voice engine can't leave the call silent.
+TURN_TIMEOUT_S = float(os.getenv("TURN_TIMEOUT_S", "20"))
+FALLBACK_LINES = ("Sorry, what was that?", "Sorry, could you say that again?", "Sorry, I missed that.")
 STT_ENGINES = ("whisper", "transcribe")
 TRANSCRIBE_REGION = os.getenv("TRANSCRIBE_REGION", "eu-west-2")
 TRANSCRIBE_LANG = os.getenv("TRANSCRIBE_LANG", "en-GB")
@@ -254,6 +266,13 @@ class VoiceSession:
     speech_frames: int = 0               # VAD-positive frames in the utterance being spoken
     continuation: bool = False           # caseworker resumed right after the caller started
     last_user_text: str = ""             # the caseworker's last turn, as sent to the LLM
+    stt_busy: bool = False               # transcribing the turn that just ended
+    queued: list = field(default_factory=list)  # pieces that ended while that was running
+    fragment: str = ""                   # unfinished piece held for the rest of the sentence
+    fragment_since: float = 0.0
+    fragment_task: object = None
+    reply_cut: bool = False              # caller's reply was cut off after it was heard
+    vad: object = None                   # this call's own Silero VAD (it keeps state between frames)
     eleven_voice_id: str = ""
     polly_voice: str = ""
     deepgram_voice: str = ""
@@ -569,6 +588,9 @@ async def narrate(request: dict):
 async def voice_session(ws: WebSocket) -> None:
     await ws.accept()
     session = VoiceSession()
+    # Silero VAD carries state from frame to frame: one shared model mixes every call's audio
+    # and misjudges pauses as soon as two calls run. Each call gets its own copy (~4 ms).
+    session.vad = copy.deepcopy(vad_model) if vad_model is not None else None
     logger.info("[Session] New connection")
 
     try:
@@ -645,6 +667,12 @@ async def voice_session(ws: WebSocket) -> None:
         # Stop any reply still being generated: nobody will hear it, and it would hold
         # the GPU while the feedback narration for this call is being made.
         session.cancel_event.set()
+        if session.fragment_task and not session.fragment_task.done():
+            session.fragment_task.cancel()
+        for _, lv in session.queued:
+            if lv is not None:
+                lv.cancel()
+        session.queued.clear()
         if session.tx_live:
             session.tx_live.cancel()
             session.tx_live = None
@@ -748,7 +776,19 @@ def transcribe(audio_bytes: bytes) -> str:
     return " ".join(seg.text for seg in segments).strip()
 
 
-class TranscribeLive:
+_TX_CLIENT = None
+
+
+def _transcribe_client():
+    """One Transcribe client for the whole server; each one starts its own network threads."""
+    global _TX_CLIENT
+    if _TX_CLIENT is None:
+        from amazon_transcribe.client import TranscribeStreamingClient
+        _TX_CLIENT = TranscribeStreamingClient(region=TRANSCRIBE_REGION)
+    return _TX_CLIENT
+
+
+class TranscribeLiveSDK:
     """Streams one utterance to Amazon Transcribe (eu-west-2, en-GB) while it is spoken.
     push() audio as it arrives; finish() ends the stream and returns the final text."""
 
@@ -767,13 +807,16 @@ class TranscribeLive:
         return await asyncio.wait_for(self.task, TRANSCRIBE_TIMEOUT_S)
 
     def cancel(self) -> None:
-        self.task.cancel()
+        # Close the stream properly rather than killing the task mid-flight: a killed stream
+        # leaves the SDK's network threads spinning, which slows every other call.
+        if self.task.done():
+            return
+        self.q.put_nowait(None)
+        asyncio.get_running_loop().call_later(TRANSCRIBE_TIMEOUT_S, self.task.cancel)
 
     async def _run(self) -> str:
-        from amazon_transcribe.client import TranscribeStreamingClient
         from amazon_transcribe.handlers import TranscriptResultStreamHandler
-        client = TranscribeStreamingClient(region=TRANSCRIBE_REGION)
-        stream = await client.start_stream_transcription(
+        stream = await _transcribe_client().start_stream_transcription(
             language_code=TRANSCRIBE_LANG, media_sample_rate_hz=SAMPLE_RATE_IN, media_encoding="pcm")
         # Latest text per result, in the order results began. A partial is replaced by its
         # final when one arrives; one that never finalises (often the last word, when the
@@ -800,6 +843,121 @@ class TranscribeLive:
 
         await asyncio.gather(feed(), _Handler(stream.output_stream).handle_events())
         return " ".join(t.strip() for t in results.values() if t.strip())
+
+
+# ── Transcribe over WebSocket ──
+_TX_SESSION = None
+
+
+def _tx_ws_url() -> str:
+    """Presigned (SigV4, 5 min) URL for Transcribe streaming over WebSocket."""
+    global _TX_SESSION
+    import botocore.session
+    from botocore.auth import SigV4QueryAuth
+    from botocore.awsrequest import AWSRequest
+    if _TX_SESSION is None:
+        _TX_SESSION = botocore.session.get_session()
+    creds = _TX_SESSION.get_credentials().get_frozen_credentials()
+    host = f"transcribestreaming.{TRANSCRIBE_REGION}.amazonaws.com:8443"
+    query = f"language-code={TRANSCRIBE_LANG}&media-encoding=pcm&sample-rate={SAMPLE_RATE_IN}"
+    req = AWSRequest(method="GET", url=f"https://{host}/stream-transcription-websocket?{query}")
+    SigV4QueryAuth(creds, "transcribe", TRANSCRIBE_REGION, expires=300).add_auth(req)
+    return "wss://" + req.url[len("https://"):]
+
+
+def _es_header(name: str, value: str) -> bytes:
+    n, v = name.encode(), value.encode()
+    return struct.pack("B", len(n)) + n + b"\x07" + struct.pack(">H", len(v)) + v
+
+
+def _audio_event(pcm: bytes) -> bytes:
+    """One AudioEvent in AWS event-stream framing (empty pcm = end of audio)."""
+    h = (_es_header(":content-type", "application/octet-stream")
+         + _es_header(":event-type", "AudioEvent") + _es_header(":message-type", "event"))
+    prelude = struct.pack(">II", 16 + len(h) + len(pcm), len(h))
+    msg = prelude + struct.pack(">I", zlib.crc32(prelude)) + h + pcm
+    return msg + struct.pack(">I", zlib.crc32(msg))
+
+
+def _es_decode(data: bytes):
+    total, hlen = struct.unpack(">II", data[:8])
+    raw, payload = data[12:12 + hlen], data[12 + hlen:total - 4]
+    headers, i = {}, 0
+    while i < len(raw):
+        nl = raw[i]
+        name = raw[i + 1:i + 1 + nl].decode()
+        i += 1 + nl
+        if raw[i] != 7:                      # Transcribe only sends string headers
+            break
+        vl = struct.unpack(">H", raw[i + 1:i + 3])[0]
+        headers[name] = raw[i + 3:i + 3 + vl].decode()
+        i += 3 + vl
+    return headers, payload
+
+
+class TranscribeLiveWS:
+    """Streams one utterance to Amazon Transcribe over its WebSocket API, on the event loop.
+    (The amazon-transcribe SDK's network threads pin a CPU core with several calls running.)
+    push() audio as it arrives; finish() ends the stream and returns the final text."""
+
+    def __init__(self, preroll: bytes = b""):
+        self.q: asyncio.Queue = asyncio.Queue()
+        if preroll:
+            self.q.put_nowait(bytes(preroll))
+        self.task = asyncio.create_task(self._run())
+
+    def push(self, pcm: bytes) -> None:
+        if not self.task.done():
+            self.q.put_nowait(bytes(pcm))
+
+    async def finish(self) -> str:
+        self.q.put_nowait(None)
+        return await asyncio.wait_for(self.task, TRANSCRIBE_TIMEOUT_S)
+
+    def cancel(self) -> None:
+        if self.task.done():
+            return
+        self.q.put_nowait(None)
+        asyncio.get_running_loop().call_later(TRANSCRIBE_TIMEOUT_S, self.task.cancel)
+
+    async def _run(self) -> str:
+        import websockets
+        url = await asyncio.to_thread(_tx_ws_url)
+        results: dict = {}       # latest text per result id, in the order results began
+        async with websockets.connect(url, max_size=None, ping_interval=None, open_timeout=10) as ws:
+            async def feed():
+                while True:
+                    pcm = await self.q.get()
+                    if pcm is None:
+                        break
+                    for i in range(0, len(pcm), 3200):        # 100 ms audio events
+                        await ws.send(_audio_event(pcm[i:i + 3200]))
+                # A little trailing silence lets Transcribe settle the last word, then end.
+                for _ in range(TRANSCRIBE_TAIL_MS // 100):
+                    await ws.send(_audio_event(b"\x00" * 3200))
+                await ws.send(_audio_event(b""))
+
+            async def read():
+                async for msg in ws:
+                    if isinstance(msg, str):
+                        continue
+                    h, payload = _es_decode(msg)
+                    if h.get(":message-type") == "exception":
+                        raise RuntimeError(f"Transcribe {h.get(':exception-type')}: {payload[:200]!r}")
+                    if h.get(":event-type") == "TranscriptEvent":
+                        for res in json.loads(payload)["Transcript"]["Results"]:
+                            alts = res.get("Alternatives") or []
+                            if alts:
+                                results[res["ResultId"]] = alts[0].get("Transcript", "")
+
+            await asyncio.gather(feed(), read())
+        return " ".join(t.strip() for t in results.values() if t.strip())
+
+# Which Transcribe client to use: "ws" (default) talks to the WebSocket API on the event loop;
+# "sdk" uses the amazon-transcribe package, whose network threads pin a CPU core under load.
+TRANSCRIBE_CLIENT = os.getenv("TRANSCRIBE_CLIENT", "ws").lower()
+TranscribeLive = TranscribeLiveSDK if TRANSCRIBE_CLIENT == "sdk" else TranscribeLiveWS
+logger.info("[STT] Transcribe client: %s", TranscribeLive.__name__)
 
 
 async def run_stt(session, audio_bytes: bytes, live) -> tuple:
@@ -977,9 +1135,23 @@ def soften_dashes(text: str) -> str:
     return re.sub(r"^\s*,\s*|\s*,\s*$", "", text)
 
 
+# Bare stage directions the model sometimes writes into the line without brackets, e.g.
+# "Take your time. long pause I'm just..." - lower-case, at the start of a sentence or after
+# a comma, and followed by the real speech (capital letter) or the end. Lower-case only, so
+# real speech ("Pause the call", "Sighs aside...") is left alone.
+_INLINE_DIRECTION = re.compile(
+    r"(?:^|(?<=[.!?,;:]\s)|(?<=…\s))"
+    r"(?:(?:a\s+)?(?:long|longer|short|brief|small|little|slight|awkward|heavy)\s+)?"
+    r"(?:pause|pauses|pausing|beat|silence|sigh|sighs|sighing|laughs|laughing|chuckles|sniffs|sniffles|"
+    r"cries|crying|sobs|hesitates|hesitating|exhales|inhales|swallows|clears (?:her|his|their) throat|"
+    r"clears throat|voice (?:breaking|shaking|cracking|wavering|trembling))"
+    r"\b[,.…]*\s*(?=[A-Z\"'“]|$)")
+
+
 def sanitize_for_tts(text: str) -> str:
     for p in _STAGE_PATTERNS:
         text = p.sub(" ", text)
+    text = _INLINE_DIRECTION.sub("", text)
     # Drop a leading lowercase narration clause if it precedes the real line.
     m = _LEADING_DIRECTION.match(text)
     if m and text[m.end():m.end()+1].isupper():
@@ -1070,24 +1242,34 @@ def elevenlabs_synth(text: str, voice_id: str | None, tone: str | None) -> bytes
         return r.read()
 
 
-# ── Amazon Polly (stays in AWS_REGION) ──
-# "Voice:engine" ids. Generative is the most natural; neural is the fallback per voice.
+# ── Amazon Polly ──
+# "Voice:engine[:region]" ids. Generative is the most natural; neural is the fallback per
+# voice. Voices run in AWS_REGION (London) unless the id names another region. Cloned
+# (custom) voices exist only in the region where they were made - the two clones below
+# are in N. Virginia, so the caller's lines are sent to the US when they are used.
 POLLY_VOICES = json.loads(os.getenv("POLLY_VOICES", "") or json.dumps([
     {"id": "Amy:generative", "name": "Amy - British female (generative)"},
     {"id": "Brian:generative", "name": "Brian - British male (generative)"},
     {"id": "Arthur:neural", "name": "Arthur - British male (neural)"},
     {"id": "Emma:neural", "name": "Emma - British female (neural)"},
     {"id": "Niamh:generative", "name": "Niamh - Irish female (generative)"},
+    {"id": "vc-e785390338:generative:us-east-1", "name": "Josh - cloned voice (US region)"},
+    {"id": "vc-53716c4878:generative:us-east-1", "name": "Clone-Audio - cloned voice (US region)"},
 ]))
 POLLY_DEFAULT_VOICE = os.getenv("POLLY_DEFAULT_VOICE", POLLY_VOICES[0]["id"] if POLLY_VOICES else "Amy:generative")
 _POLLY_IDS = {v["id"] for v in POLLY_VOICES}
-_polly = {"client": None, "ok": None, "t": 0.0}
+_polly = {"client": None, "ok": None, "t": 0.0, "clients": {}}
 
 
-def polly_client():
-    if _polly["client"] is None:
-        _polly["client"] = boto3.client("polly", region_name=AWS_REGION)
-    return _polly["client"]
+def polly_client(region: str | None = None):
+    region = region or AWS_REGION
+    if region == AWS_REGION:
+        if _polly["client"] is None:
+            _polly["client"] = boto3.client("polly", region_name=AWS_REGION)
+        return _polly["client"]
+    if region not in _polly["clients"]:
+        _polly["clients"][region] = boto3.client("polly", region_name=region)
+    return _polly["clients"][region]
 
 
 def polly_available() -> bool:
@@ -1108,11 +1290,74 @@ def polly_voice(voice: str | None) -> str:
     return v if v in _POLLY_IDS else POLLY_DEFAULT_VOICE
 
 
+# ── Respellings for the US-region (cloned, en-US) Polly voices only ──
+# Cloned voices only speak en-US: they misread UK place names and Irish/Welsh/Scottish
+# names, say "zee", and use US pronunciations (schedule, route, aluminium). These
+# respellings apply only to Polly voices whose id names a region other than London, and
+# only to what is spoken: the transcript keeps the real words. The London voices are left
+# alone - several of these would make them sound worse. Override with US_VOICE_RESPELL
+# (JSON). A lower-case entry also matches with a capital first letter.
+US_VOICE_RESPELL = json.loads(os.getenv("US_VOICE_RESPELL", "") or json.dumps({
+    # UK places
+    "Keighley": "Keethly", "Loughborough": "Luffburra", "Bicester": "Bister",
+    "Towcester": "Toaster", "Alnwick": "Annick", "Leominster": "Lemster",
+    "Wymondham": "Windum", "Warwick": "Worrick", "Norwich": "Norritch",
+    "Hertford": "Hartfud", "Derby": "Darby", "Berkshire": "Barksher",
+    "Worcestershire": "Woostersher", "Southwark": "Suthuck", "Greenwich": "Grennich",
+    "Woolwich": "Wullich", "Marylebone": "Marlybun", "Edinburgh": "Edinburra",
+    "Middlesbrough": "Middlesbruh", "Salisbury": "Sawlsbree", "Bournemouth": "Bornmuth",
+    "Milngavie": "Mullguy", "Kirkcudbright": "Kurcoobree", "Caerphilly": "Karfilly",
+    "Llanelli": "Lanethly", "Leicester": "Lester", "Worcester": "Wooster",
+    "Gloucester": "Gloster",
+    # Irish, Welsh and Scottish names
+    "Niamh": "Neeve", "Siobhan": "Shivawn", "Saoirse": "Seersha", "Aoife": "Eefa",
+    "Caoimhe": "Keeva", "Sinéad": "Shinayd", "Sinead": "Shinayd", "Ciarán": "Keerawn",
+    "Ciaran": "Keerawn", "Oisín": "Usheen", "Oisin": "Usheen", "Eoin": "Owen",
+    "Pádraig": "Pawdrig", "Padraig": "Pawdrig", "Róisín": "Rosheen", "Roisin": "Rosheen",
+    "Gráinne": "Grawnya", "Grainne": "Grawnya", "Siân": "Shahn", "Rhys": "Reese",
+    "Dafydd": "Davith", "Menzies": "Mingis", "Dalziel": "Dee-ell", "Cholmondeley": "Chumly",
+    # Abbreviations, said in full
+    "NINo": "National Insurance number", "NI number": "National Insurance number",
+    "UC": "Universal Credit", "DOB": "date of birth",
+    "DEO": "deduction from earnings order", "Rd": "Road", "Ave": "Avenue", "Cres": "Crescent",
+    # US pronunciations of UK words
+    "schedule": "shedjool", "schedules": "shedjools", "route": "root", "routes": "roots",
+    "garage": "garridge", "garages": "garridges", "privacy": "privvacy",
+    "tomato": "tomahto", "tomatoes": "tomahtoes", "vitamin": "vittamin",
+    "vitamins": "vittamins", "leisure": "lezher",
+    # Not "aluminium": no respelling moved the Josh clone off "aluminum", and respelling
+    # made Clone-Audio (which says it right) worse. Tested 7 Dec 2026 with Whisper.
+}))
+
+
+def _respell_table(table: dict) -> dict:
+    out = dict(table)
+    for k, v in table.items():
+        if k[:1].islower():
+            out.setdefault(k[:1].upper() + k[1:], v[:1].upper() + v[1:])
+    return out
+
+
+_US_RESPELL = _respell_table(US_VOICE_RESPELL)
+_US_RESPELL_RE = (re.compile(r"(?<![\w'])(" + "|".join(sorted(map(re.escape, _US_RESPELL), key=len, reverse=True))
+                             + r")(?![\w'])") if _US_RESPELL else None)
+_LONE_Z = re.compile(r"(?<![\w'])Z(?![\w'])")    # a spelled-out letter Z: "zed", not "zee"
+
+
+def respell_for_us_voice(text: str) -> str:
+    if _US_RESPELL_RE:
+        text = _US_RESPELL_RE.sub(lambda m: _US_RESPELL[m.group(1)], text)
+    return _LONE_Z.sub("zed", text)
+
+
 def polly_synth(text: str, voice: str | None, tone: str | None = None) -> bytes:
     """Blocking Polly TTS -> int16 PCM mono at SAMPLE_RATE_OUT. Polly PCM is 16 kHz max,
     so it is resampled to 24 kHz. Polly voices take no tone instruction."""
-    vid, _, engine = polly_voice(voice).partition(":")
-    resp = polly_client().synthesize_speech(Text=text, VoiceId=vid, Engine=engine or "neural",
+    vid, _, rest = polly_voice(voice).partition(":")
+    engine, _, region = rest.partition(":")
+    if region and region != AWS_REGION:          # the US-region cloned voices only
+        text = respell_for_us_voice(text)
+    resp = polly_client(region or None).synthesize_speech(Text=text, VoiceId=vid, Engine=engine or "neural",
                                             OutputFormat="pcm", SampleRate="16000")
     pcm16 = resp["AudioStream"].read()
     x = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
@@ -1636,6 +1881,7 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
                 break
         # Producer finished with nothing usable â†’ speak the fallback if provided.
         if not parts and fallback and not session.cancel_event.is_set():
+            logger.warning("[Turn] no usable reply from the model; saying %r", fallback)
             await _speak_one(fallback)
 
     except asyncio.CancelledError:
@@ -1673,9 +1919,31 @@ async def _consume_and_speak(ws, session, queue, producer, t0, fallback=None) ->
 
 
 async def stream_response(ws, session, t0, fallback=None) -> None:
+    """Generate and speak a reply. The caller always says something: if the model gives
+    nothing usable, or no audio has started within TURN_TIMEOUT_S, it says a short line."""
+    fallback = fallback or FALLBACK_LINES[int(time.time()) % len(FALLBACK_LINES)]
     queue: asyncio.Queue = asyncio.Queue()
     producer = asyncio.create_task(llm_sentence_producer(session, queue))
-    await _consume_and_speak(ws, session, queue, producer, t0, fallback=fallback)
+    session.audio_started_at = 0.0
+    task = asyncio.create_task(_consume_and_speak(ws, session, queue, producer, t0, fallback=fallback))
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.5)
+            if (not task.done() and not session.audio_started_at
+                    and not session.cancel_event.is_set() and time.time() - t0 > TURN_TIMEOUT_S):
+                logger.warning("[Turn] no reply audio after %.0fs; giving up on it", time.time() - t0)
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                session.cancel_event.clear()
+                session.processing = True
+                await speak_text(ws, session, fallback, time.time())
+                return
+    except asyncio.CancelledError:      # barge-in or session end
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+        raise
 
 
 async def speak_text(ws, session, text, t0) -> None:
@@ -1755,23 +2023,93 @@ def _take_back_interrupted_turn(session) -> str:
     return ""
 
 
+def _is_fragment(text: str) -> bool:
+    """A short piece that doesn't end a sentence: "OK,", "Hello, you", "Thank you"."""
+    t = text.strip()
+    return bool(t) and len(re.findall(r"[A-Za-z0-9']+", t)) <= FRAGMENT_WORDS and not t.endswith((".", "?", "!"))
+
+
+async def _release_fragment(ws, session) -> None:
+    """Answer a held fragment once the caseworker has gone quiet (if nothing joined it)."""
+    try:
+        while True:
+            await asyncio.sleep(FRAGMENT_WAIT_S)
+            if not session.fragment:
+                return
+            busy = session.speech_started or session.stt_busy or session.processing
+            if busy and time.time() - session.fragment_since < FRAGMENT_MAX_WAIT_S:
+                continue                     # still talking: the rest will join when it ends
+            break
+        if session.processing or not session.fragment:
+            return                           # joins the next turn instead
+        text, session.fragment = session.fragment, ""
+        logger.info("[Turn] nothing followed %r; answering it", text[:60])
+        session.processing = True
+        session.cancel_event.clear()
+        await _answer(ws, session, text, time.time())
+    except asyncio.CancelledError:
+        pass
+
+
 async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: bytes, live=None) -> None:
     """STT + filtering, then kick off the streaming speak as a background task.
     Returns immediately so the receive loop keeps reading mic audio (enables barge-in)."""
+    if session.stt_busy:
+        # Ended while the previous piece was still being transcribed: it's the same turn.
+        session.queued.append((audio_bytes, live))
+        return
     if session.processing:
         if live is not None:
             live.cancel()
         return
     session.processing = True
+    session.stt_busy = True
     session.cancel_event.clear()
     t0 = time.time()
-    loop = asyncio.get_running_loop()
 
     try:
         user_text, stt_used = await run_stt(session, audio_bytes, live)
         logger.info("[TIMING] STT %.0fms -> %r (%s)", (time.time() - t0) * 1000, user_text[:60], stt_used)
+        while session.queued:
+            more_bytes, more_live = session.queued.pop(0)
+            more, _ = await run_stt(session, more_bytes, more_live)
+            logger.info("[Turn] joined a piece spoken during transcription: %r", more[:60])
+            user_text = f"{user_text} {more}".strip()
+    except Exception as e:
+        logger.error("[Pipeline] %s", e, exc_info=True)
+        session.queued.clear()
+        session.processing = False
+        return
+    finally:
+        session.stt_busy = False
 
+    if session.fragment:
+        user_text = f"{session.fragment} {user_text}".strip()
+        logger.info("[Turn] joined held fragment: %r", user_text[:80])
+        session.fragment = ""
+    else:
+        session.fragment_since = time.time()
+    if session.fragment_task and not session.fragment_task.done():
+        session.fragment_task.cancel()
+    session.fragment_task = None
+
+    # Unfinished, or they're already talking again: wait for the rest of the sentence.
+    if (user_text and (_is_fragment(user_text) or session.speech_started)
+            and time.time() - session.fragment_since < FRAGMENT_MAX_WAIT_S):
+        logger.info("[Turn] holding %r for the rest of the sentence", user_text[:60])
+        session.fragment = user_text
+        session.processing = False
+        session.fragment_task = asyncio.create_task(_release_fragment(ws, session))
+        return
+
+    await _answer(ws, session, user_text, t0)
+
+
+async def _answer(ws: WebSocket, session: VoiceSession, user_text: str, t0: float) -> None:
+    """Filter the caseworker's turn and start the caller's reply (or go back to listening)."""
+    try:
         continuing, session.continuation = session.continuation, False
+        cut, session.reply_cut = session.reply_cut, False
 
         cleaned = user_text.lower().strip().rstrip(".!?,")
         filtered = (not user_text) or cleaned in BACKCHANNEL or cleaned in HALLUCINATIONS or len(cleaned) < 3
@@ -1793,6 +2131,13 @@ async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: b
             user_text = f"{prev} {new}".strip()
             if new:
                 await safe_send_json(ws, {"type": "transcript", "role": "USER", "text": new})
+        elif filtered and cut:
+            # The caller was cut off mid-reply and the caseworker only said "okay" (or nothing
+            # we could use): don't leave the line silent - let the caller carry on.
+            logger.info("[Turn] caller was cut off by %r; carrying on", user_text[:40])
+            if user_text:
+                await safe_send_json(ws, {"type": "transcript", "role": "USER", "text": user_text})
+            user_text = user_text or "[pause]"
         elif filtered:
             session.processing = False
             return
@@ -1800,7 +2145,11 @@ async def process_utterance(ws: WebSocket, session: VoiceSession, audio_bytes: b
             await safe_send_json(ws, {"type": "transcript", "role": "USER", "text": user_text})
 
         await safe_send_json(ws, {"type": "turn_end", "role": "USER"})
-        session.conversation.append({"role": "user", "content": [{"text": user_text}]})
+        conv = session.conversation
+        if conv and conv[-1].get("role") == "user":
+            # Previous turn got no reply on record: merge, as the model needs turns to alternate.
+            user_text = f"{conv.pop()['content'][0]['text']} {user_text}".strip()
+        conv.append({"role": "user", "content": [{"text": user_text}]})
         session.last_user_text = user_text
 
         # Speaking phase runs concurrently; stream_response resets `processing` when done.
@@ -1823,8 +2172,10 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
     # (ai_speaking is set as soon as the reply starts generating, so key on "no audio yet".)
     pending = (session.processing and session.tts_task is not None
                and not session.tts_task.done() and not session.audio_started_at)
-    # Still transcribing the turn: ignore the mic so its trailing silence can't re-trigger.
-    if session.processing and not audible and not pending:
+    # Reply being prepared (after transcription): ignore the mic so its trailing silence
+    # can't re-trigger. While transcribing, keep listening: the caseworker may still be
+    # mid-sentence ("OK, ... I can see your case here"), and that audio must not be lost.
+    if session.processing and not audible and not pending and not session.stt_busy:
         return
 
     session.vad_buffer.extend(pcm_bytes)
@@ -1839,7 +2190,7 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
         session.vad_buffer = session.vad_buffer[vad_chunk:]
         pcm_f = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
         try:
-            prob = vad_model(torch.from_numpy(pcm_f), SAMPLE_RATE_IN).item()
+            prob = (session.vad or vad_model)(torch.from_numpy(pcm_f), SAMPLE_RATE_IN).item()
         except Exception as e:
             logger.warning("[VAD] %s", e)
             continue
@@ -1856,10 +2207,15 @@ async def process_audio_chunk(ws: WebSocket, session: VoiceSession, pcm_bytes: b
                     else:
                         logger.info("[BargeIn] %d frames of speech (VAD %.2f) %.1fs into the reply",
                                     session.barge_frames, prob, since)
-                    resumed = pending or (bool(session.audio_started_at) and since < CONTINUATION_WINDOW_S)
+                    heard = bool(session.audio_started_at)
+                    # Still playing? Inside the safety margin after the reply has finished,
+                    # speech is the caseworker's next turn: keep the caller's reply.
+                    playing = session.ai_speaking or time.time() < session.playback_until
+                    resumed = pending or (heard and playing and since < CONTINUATION_WINDOW_S)
                     await trigger_barge_in(ws, session)
                     audible = pending = False
                     session.continuation = resumed and bool(session.last_user_text)
+                    session.reply_cut = heard and playing and not session.continuation
                     session.speech_frames = session.barge_frames
                     # Begin capturing the interrupting utterance right away.
                     session.audio_buffer = bytearray(chunk)
