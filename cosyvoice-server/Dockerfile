@@ -1,4 +1,4 @@
-# CMS Voice Training - CosyVoice 3 TTS sidecar
+# CBS Voice Training - CosyVoice 3 TTS sidecar
 # Separate image so CosyVoice's Python 3.10 / torch pins can't disturb the
 # Chatterbox + Whisper image. Model weights are downloaded on first start into
 # the mounted /models volume (persisted on the host), not baked into the image.
