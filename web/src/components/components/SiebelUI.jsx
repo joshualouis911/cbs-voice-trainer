@@ -111,7 +111,7 @@ export function SiebelHeader({ caseRef }) {
     <div>
       <div style={styles.globalHeader}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div style={{ fontWeight: 'bold', color: '#000' }}>Child Maintenance Service</div>
+          <div style={{ fontWeight: 'bold', color: '#000' }}>Career Based Service</div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: '11px' }}>
           <span>MCMC Nav Model</span>

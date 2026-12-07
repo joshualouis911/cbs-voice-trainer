@@ -1,5 +1,5 @@
 #!/bin/bash
-# CMS Voice GPU stack: Chatterbox/Whisper server + CosyVoice 3 sidecar.
+# CBS Voice GPU stack: Chatterbox/Whisper server + CosyVoice 3 sidecar.
 # Replaces the hand-typed `docker run` commands from shell history.
 #   sudo ./voice-stack.sh build   # build both images
 #   sudo ./voice-stack.sh up      # (re)create both containers
