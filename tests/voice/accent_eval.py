@@ -18,12 +18,14 @@ It also writes a shuffled, unlabelled listening-test pack (clips + answer key) s
 listeners can rate naturalness and accent, and try to tell clones from the real speaker.
 
 Run inside the voice server container (it has Whisper, transformers and Polly access):
-  PYTHONPATH=/tmp/evalpkgs python accent_eval.py OUT_DIR \
+  python accent_eval.py OUT_DIR \
       --voice "Josh=vc-e785390338:generative:us-east-1@/tmp/clone_prep/josh_*.wav" \
       --voice "Clone-Audio=vc-53716c4878:generative:us-east-1@/tmp/clone_prep/clone_*.wav" \
       --voice Amy=Amy:generative --voice Brian=Brian:generative
 Needs: pip install --target /tmp/evalpkgs --no-deps speechbrain hyperpyyaml sentencepiece \
        "ruamel.yaml==0.17.40" "ruamel.yaml.clib==0.2.8"
+(kept apart from the server's packages; do not put that folder on PYTHONPATH - the script
+adds it itself, last, after the WavLM model has loaded, or PyTorch's imports break)
 Voice clips are personal data: keep the output out of Git.
 """
 import argparse
@@ -114,7 +116,9 @@ def wer(norm, ref, hyp):
 
 
 class Accent:
-    def __init__(self):
+    def __init__(self, pkgs="/tmp/evalpkgs"):
+        if pkgs and pkgs not in sys.path:
+            sys.path.append(pkgs)
         from speechbrain.inference.classifiers import EncoderClassifier
         self.clf = EncoderClassifier.from_hparams(source="Jzuluaga/accent-id-commonaccent_ecapa",
                                                   savedir="/tmp/evalmodels/accent", run_opts={"device": "cpu"})
@@ -149,6 +153,7 @@ def main():
                     help='name=POLLY_ID[@REF_GLOB], POLLY_ID as in the app ("Amy:generative", "vc-...:generative:us-east-1")')
     ap.add_argument("--server", default="/app/server.py")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--pkgs", default="/tmp/evalpkgs", help="folder holding SpeechBrain (pip --target)")
     args = ap.parse_args()
     out = args.out
     os.makedirs(f"{out}/clips", exist_ok=True)
@@ -182,7 +187,14 @@ def main():
                        compute_type="float16" if torch.cuda.is_available() else "int8")
     report = {"voices": {}, "references": {}, "script_lines": len(SCRIPT)}
     per_line = []
-    accent = Accent()
+    # The speaker-likeness model loads before SpeechBrain's folder joins the path (see the
+    # note at the top). One copy serves every voice.
+    emb = None
+    if any(ref for _, _, ref in voices):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from clone_eval import Embedder
+        emb = Embedder()
+    accent = Accent(args.pkgs)
     for name, vid, ref in voices:
         errs = words = 0
         misses, leaks, acc_rows, cat_err = [], [], [], {}
@@ -219,9 +231,6 @@ def main():
                 chunks += [x16[i:i + 8 * 16000] for i in range(0, len(x16) - 8 * 16000 + 1, 8 * 16000)][:6]
             report["references"][f"{name} (real recordings)"] = summarise_accent([accent(c) for c in chunks])
             try:
-                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-                from clone_eval import Embedder
-                emb = Embedder()
                 ref_e = [emb(c) for c in chunks]
                 syn_e = [emb(clips[(name, lid)][1]) for lid, *_ in SCRIPT]
                 r["likeness_to_real_speaker"] = round(float(np.mean([[np.dot(a, b) for b in ref_e] for a in syn_e])), 3)

@@ -87,7 +87,7 @@ It also writes a listening-test pack: shuffled, unlabelled clips (6 lines per vo
 
 ```
 pip install --target /tmp/evalpkgs --no-deps speechbrain hyperpyyaml sentencepiece "ruamel.yaml==0.17.40" "ruamel.yaml.clib==0.2.8"
-PYTHONPATH=/tmp/evalpkgs python accent_eval.py /tmp/accent_out \
+python accent_eval.py /tmp/accent_out \
   --voice "Josh=vc-e785390338:generative:us-east-1@/tmp/clone_prep/josh_*.wav" --voice Amy=Amy:generative
 ```
 
