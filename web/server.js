@@ -174,15 +174,20 @@ app.post('/api/criteria', async (req, res) => { await writeFile(CRITERIA_FILE, J
 // ── TTS Narration (proxy to GPU server) ──
 app.post('/api/narrate', async (req, res) => {
   try {
-    const { text, voiceKey, ttsEngine } = req.body;
+    const { text, voiceKey, ttsEngine, elevenVoiceId, pollyVoiceId, deepgramVoiceId } = req.body;
     if (!text) return res.status(400).json({ error: 'No text' });
     const r = await fetch(GPU_HEALTH_URL.replace('/health', '/narrate'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: ttsEngine || 'chatterbox' }),
+      body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: ttsEngine || 'chatterbox', elevenVoiceId: elevenVoiceId || '', pollyVoiceId: pollyVoiceId || '', deepgramVoiceId: deepgramVoiceId || '' }),
     });
     const data = await r.json();
-    res.json(data);
+    // The browser plays this response as raw int16 PCM (streamNarration). Sending the JSON
+    // itself made it play the JSON text as audio - loud static after every session.
+    if (!r.ok || !data.audio) return res.status(r.status === 200 ? 502 : r.status).json({ error: data.detail || 'No audio' });
+    const pcm = Buffer.from(data.audio, 'base64');
+    res.set({ 'Content-Type': 'application/octet-stream', 'X-Sample-Rate': String(data.sampleRate || 24000), 'Content-Length': pcm.length });
+    res.end(pcm);
   } catch (e) {
     res.status(500).json({ error: 'Narration failed: ' + e.message });
   }
