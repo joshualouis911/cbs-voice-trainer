@@ -1290,11 +1290,73 @@ def polly_voice(voice: str | None) -> str:
     return v if v in _POLLY_IDS else POLLY_DEFAULT_VOICE
 
 
+# ── Respellings for the US-region (cloned, en-US) Polly voices only ──
+# Cloned voices only speak en-US: they misread UK place names and Irish/Welsh/Scottish
+# names, say "zee", and use US pronunciations (schedule, route, aluminium). These
+# respellings apply only to Polly voices whose id names a region other than London, and
+# only to what is spoken: the transcript keeps the real words. The London voices are left
+# alone - several of these would make them sound worse. Override with US_VOICE_RESPELL
+# (JSON). A lower-case entry also matches with a capital first letter.
+US_VOICE_RESPELL = json.loads(os.getenv("US_VOICE_RESPELL", "") or json.dumps({
+    # UK places
+    "Keighley": "Keethly", "Loughborough": "Luffburra", "Bicester": "Bister",
+    "Towcester": "Toaster", "Alnwick": "Annick", "Leominster": "Lemster",
+    "Wymondham": "Windum", "Warwick": "Worrick", "Norwich": "Norritch",
+    "Hertford": "Hartfud", "Derby": "Darby", "Berkshire": "Barksher",
+    "Worcestershire": "Woostersher", "Southwark": "Suthuck", "Greenwich": "Grennich",
+    "Woolwich": "Wullich", "Marylebone": "Marlybun", "Edinburgh": "Edinburra",
+    "Middlesbrough": "Middlesbruh", "Salisbury": "Sawlsbree", "Bournemouth": "Bornmuth",
+    "Milngavie": "Mullguy", "Kirkcudbright": "Kurcoobree", "Caerphilly": "Karfilly",
+    "Llanelli": "Lanethly", "Leicester": "Lester", "Worcester": "Wooster",
+    "Gloucester": "Gloster",
+    # Irish, Welsh and Scottish names
+    "Niamh": "Neeve", "Siobhan": "Shivawn", "Saoirse": "Seersha", "Aoife": "Eefa",
+    "Caoimhe": "Keeva", "Sinéad": "Shinayd", "Sinead": "Shinayd", "Ciarán": "Keerawn",
+    "Ciaran": "Keerawn", "Oisín": "Usheen", "Oisin": "Usheen", "Eoin": "Owen",
+    "Pádraig": "Pawdrig", "Padraig": "Pawdrig", "Róisín": "Rosheen", "Roisin": "Rosheen",
+    "Gráinne": "Grawnya", "Grainne": "Grawnya", "Siân": "Shahn", "Rhys": "Reese",
+    "Dafydd": "Davith", "Menzies": "Mingis", "Dalziel": "Dee-ell", "Cholmondeley": "Chumly",
+    # Abbreviations, said in full
+    "NINo": "National Insurance number", "NI number": "National Insurance number",
+    "UC": "Universal Credit", "DOB": "date of birth",
+    "DEO": "deduction from earnings order", "Rd": "Road", "Ave": "Avenue", "Cres": "Crescent",
+    # US pronunciations of UK words
+    "schedule": "shedjool", "schedules": "shedjools", "route": "root", "routes": "roots",
+    "garage": "garridge", "garages": "garridges", "privacy": "privvacy",
+    "tomato": "tomahto", "tomatoes": "tomahtoes", "vitamin": "vittamin",
+    "vitamins": "vittamins", "leisure": "lezher",
+    # Not "aluminium": no respelling moved the Josh clone off "aluminum", and respelling
+    # made Clone-Audio (which says it right) worse. Tested 7 Dec 2026 with Whisper.
+}))
+
+
+def _respell_table(table: dict) -> dict:
+    out = dict(table)
+    for k, v in table.items():
+        if k[:1].islower():
+            out.setdefault(k[:1].upper() + k[1:], v[:1].upper() + v[1:])
+    return out
+
+
+_US_RESPELL = _respell_table(US_VOICE_RESPELL)
+_US_RESPELL_RE = (re.compile(r"(?<![\w'])(" + "|".join(sorted(map(re.escape, _US_RESPELL), key=len, reverse=True))
+                             + r")(?![\w'])") if _US_RESPELL else None)
+_LONE_Z = re.compile(r"(?<![\w'])Z(?![\w'])")    # a spelled-out letter Z: "zed", not "zee"
+
+
+def respell_for_us_voice(text: str) -> str:
+    if _US_RESPELL_RE:
+        text = _US_RESPELL_RE.sub(lambda m: _US_RESPELL[m.group(1)], text)
+    return _LONE_Z.sub("zed", text)
+
+
 def polly_synth(text: str, voice: str | None, tone: str | None = None) -> bytes:
     """Blocking Polly TTS -> int16 PCM mono at SAMPLE_RATE_OUT. Polly PCM is 16 kHz max,
     so it is resampled to 24 kHz. Polly voices take no tone instruction."""
     vid, _, rest = polly_voice(voice).partition(":")
     engine, _, region = rest.partition(":")
+    if region and region != AWS_REGION:          # the US-region cloned voices only
+        text = respell_for_us_voice(text)
     resp = polly_client(region or None).synthesize_speech(Text=text, VoiceId=vid, Engine=engine or "neural",
                                             OutputFormat="pcm", SampleRate="16000")
     pcm16 = resp["AudioStream"].read()
