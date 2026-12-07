@@ -8,6 +8,10 @@ As of 7 December 2026 · Author: Joshua Louis
 
 The service is tested at every handoff a trainee's call passes through: their speech in, the words the service hears, the AI caller's reply, and the voice that speaks it back. Each handoff is tested on its own, then together in scripted calls, then under load. This approach sets out what is tested, how, the pass criteria, and the baseline results from 4 December 2026.
 
+![Scripted tests check both sides of every turn with synthetic speech](img/how-voice-tests-work.png)
+
+The automated tests use synthetic speech, not a person. Polly reads the caseworker script and the audio is streamed into the live service as microphone audio, exactly as a browser sends it. Each turn is checked twice: the words the service heard against the script, and the caller's recorded reply, transcribed by an independent Whisper, against the text it meant to say. Real human voices, the browser and the network are covered by A-02, E-03 and UAT-01, which have not been run yet.
+
 **In scope**
 
 | Component | What it does | Options under test |
@@ -115,7 +119,7 @@ Tests run against the shared GPU server in eu-west-2 using scripted speech, so e
 - GPU server `i-00145ed0b25fa009e` (g5.2xlarge, A10G) running the voice server and CosyVoice containers; web app on port 3000.
 - Qwen3-TTS on a SageMaker endpoint, started only for its tests and deleted after (about $2.10 an hour).
 - Scripts run inside the voice-server container and reach the service at `127.0.0.1:8000`, so network latency from browsers is not included. Add a browser-side check for that before go-live.
-- Results are kept on the server under `/home/ubuntu/loadtest/`; move the scripts into the repository under `tests/` so every change runs the same tests.
+- The scripts are in the repository under `tests/voice/` ([PR #7](https://github.com/joshualouis911/cbs-voice-trainer/pull/7)), with a README on how to run them; results are kept on the server under `/home/ubuntu/loadtest/`.
 
 ## How to run a test cycle
 
@@ -192,7 +196,7 @@ The biggest gap is that every accuracy figure so far comes from clean synthetic 
 
 - [ ] Read reference numbers digit by digit, then rerun A-03 (U-05)
 - [ ] Collect 20 consented recordings and run A-02 on Whisper and Transcribe
-- [ ] Move the test scripts into the repository under `tests/` and run U and C tests on every PR
+- [ ] Write unit tests U-01 to U-05 and run U and C tests on every PR (the harness is now in `tests/voice/`)
 - [ ] Run P-01 in steps up to 30 calls on Qwen3-TTS + Transcribe with autoscaling, then the P-02 soak test for 2 hours at the target number of calls
 - [ ] Run the resilience tests R-01 to R-03
 - [ ] Confirm the AWS AI-services opt-out for Transcribe and Polly (S-02)
