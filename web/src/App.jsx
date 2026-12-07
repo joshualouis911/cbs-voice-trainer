@@ -228,6 +228,7 @@ RULES:
         firstMessage: promptData.firstMessage || '',
         opensCall: promptData.opensCall !== false,
         ttsEngine: promptData.ttsEngine || 'chatterbox',
+        sttEngine: promptData.sttEngine || 'whisper',
         elevenVoiceId: promptData.elevenVoiceId || '',
         pollyVoiceId: promptData.pollyVoiceId || '',
         deepgramVoiceId: promptData.deepgramVoiceId || '',
@@ -375,6 +376,8 @@ export default function CMSVoiceTraining() {
   const [pollyVoiceId, setPollyVoiceId] = useState(() => { try { return localStorage.getItem('pollyVoiceId') || ''; } catch { return ''; } });
   const [deepgramReady, setDeepgramReady] = useState(false);
   const [qwenReady, setQwenReady] = useState(false);
+  const [sttEngine, setSttEngine] = useState(() => { try { return localStorage.getItem('sttEngine') || 'whisper'; } catch { return 'whisper'; } });
+  const [transcribeReady, setTranscribeReady] = useState(false);
   const [deepgramVoices, setDeepgramVoices] = useState([]);
   const [deepgramVoiceId, setDeepgramVoiceId] = useState(() => { try { return localStorage.getItem('deepgramVoiceId') || ''; } catch { return ''; } });
   useEffect(() => { fetch('/api/voice-health').then(r => r.json()).then(d => {
@@ -385,9 +388,11 @@ export default function CMSVoiceTraining() {
     setPollyVoices(Array.isArray(d.polly_voices) ? d.polly_voices : []);
     setDeepgramReady(!!(d.tts_engines && d.tts_engines.deepgram));
     setQwenReady(!!(d.tts_engines && d.tts_engines.qwen));
+    setTranscribeReady(!!(d.stt_engines && d.stt_engines.transcribe));
     setDeepgramVoices(Array.isArray(d.deepgram_voices) ? d.deepgram_voices : []);
   }).catch(() => {}); }, []);
   const chooseEngine = (e) => { setTtsEngine(e); try { localStorage.setItem('ttsEngine', e); } catch {} };
+  const chooseStt = (e) => { setSttEngine(e); try { localStorage.setItem('sttEngine', e); } catch {} };
   const chooseElevenVoice = (v) => { setElevenVoiceId(v); try { localStorage.setItem('elevenVoiceId', v); } catch {} };
   const choosePollyVoice = (v) => { setPollyVoiceId(v); try { localStorage.setItem('pollyVoiceId', v); } catch {} };
   const chooseDeepgramVoice = (v) => { setDeepgramVoiceId(v); try { localStorage.setItem('deepgramVoiceId', v); } catch {} };
@@ -596,6 +601,7 @@ export default function CMSVoiceTraining() {
     voiceKey: sc.caller.voiceKey || 'male_british',
     opensCall: sc.caller.opensCall !== false,
     ttsEngine,
+    sttEngine: sttEngine === 'transcribe' && !transcribeReady ? 'whisper' : sttEngine,
     elevenVoiceId,
     pollyVoiceId,
     deepgramVoiceId,
@@ -772,6 +778,14 @@ export default function CMSVoiceTraining() {
                 {elevenVoices.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
               </select>
             )}
+          </div>
+          <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
+            <label htmlFor="sttEngine" style={{ fontSize: 12, color: "#5e6d7a" }}>Speech recognition</label>
+            <select id="sttEngine" value={sttEngine} onChange={e => chooseStt(e.target.value)}
+              style={{ background: "#11161c", color: "#e8ecf0", border: "1px solid #24303b", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}>
+              <option value="whisper">Whisper large-v3 (GPU)</option>
+              <option value="transcribe" disabled={!transcribeReady}>Amazon Transcribe (AWS London){transcribeReady ? "" : " (unavailable)"}</option>
+            </select>
           </div>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
