@@ -4,7 +4,7 @@ import numpy as np, soundfile as sf
 from faster_whisper import WhisperModel
 
 VOICES = "/app/voices"; COSY = "http://cms-voice-cosyvoice:8010"
-TEST = "Yeah, I'm John, and I'm calling about my child maintenance payments because they've gone up again."
+TEST = "Yeah, I'm John, and I'm calling about my Career Based Service payments because they've gone up again."
 asr = WhisperModel("small.en", device="cpu", compute_type="int8")
 
 def frames_db(x, sr, win=0.03):

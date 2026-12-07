@@ -1,5 +1,5 @@
 """
-CMS Voice Training â€” Open Source GPU Voice Server
+CBS Voice Training â€” Open Source GPU Voice Server
 Whisper Large v3 (STT) + Chatterbox-Turbo (TTS) + Silero VAD (Turn Detection)
 """
 
@@ -111,7 +111,7 @@ _SENT_END = re.compile(r"[.!?]+[\"')\]]?(?:\s|$)")
 # â”€â”€ Opening prompts (caller's first turn) â”€â”€
 TONE_OPENING = {
     "nervous": "The phone is ringing and the caseworker has just answered. Introduce yourself nervously â€” stumble over your words, use 'um' and 'sorry to bother you'. Keep it to 2-3 sentences.",
-    "confused": "The phone is ringing and the caseworker has just answered. Introduce yourself but sound confused about why you're calling â€” 'I was told I need to ring about something to do with child maintenance?' Keep it to 2-3 sentences.",
+    "confused": "The phone is ringing and the caseworker has just answered. Introduce yourself but sound confused about why you're calling â€” 'I was told I need to ring about something to do with Career Based Service?' Keep it to 2-3 sentences.",
     "upset": "The phone is ringing and the caseworker has just answered. Introduce yourself sounding distressed â€” take a moment, sound like you've been dreading this call. Keep it to 2-3 sentences.",
     "frustrated": "The phone is ringing and the caseworker has just answered. Introduce yourself impatiently â€” you've been trying to sort this out and you're fed up. Keep it to 2-3 sentences.",
     "angry": "The phone is ringing and the caseworker has just answered. Introduce yourself angrily â€” you've been waiting weeks and you're furious. Keep it to 2-3 sentences.",
@@ -273,7 +273,7 @@ class VoiceSession:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
-app = FastAPI(title="CMS Voice Training - GPU Server")
+app = FastAPI(title="CBS Voice Training - GPU Server")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1715,7 +1715,7 @@ async def generate_opening(ws, session, config) -> None:
     tone = config.get("tone", "neutral")
     first_message = config.get("firstMessage", "")
     caller_name = config.get("callerName", "the caller")
-    fallback = f"Hello, my name is {caller_name}. I am calling about my child maintenance case."
+    fallback = f"Hello, my name is {caller_name}. I am calling about my Career Based Service case."
 
     if first_message:
         session.tts_task = asyncio.create_task(speak_text(ws, session, first_message, t0))

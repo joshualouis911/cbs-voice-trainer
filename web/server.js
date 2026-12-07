@@ -59,7 +59,7 @@ app.post('/api/classify', async (req, res) => {
   try {
     const cmd = new ConverseCommand({
       modelId: process.env.CLASSIFY_MODEL_ID || 'amazon.nova-pro-v1:0',
-      messages: [{ role: 'user', content: [{ text: `You are a CMS caseworker training system. Based on the conversation transcript, classify which screen the caseworker should be viewing.
+      messages: [{ role: 'user', content: [{ text: `You are a CBS caseworker training system. Based on the conversation transcript, classify which screen the caseworker should be viewing.
 Available screens: case_overview, income_details, income_action, payment_history, notes_screen
 Training steps: ${JSON.stringify(steps)}
 Current step: ${currentStep}
@@ -100,7 +100,7 @@ app.post('/api/evaluate', async (req, res) => {
     const truncatedTranscript = transcript.length > 6000 ? transcript.slice(-6000) : transcript;
     const cmd = new ConverseCommand({
       modelId: process.env.EVALUATE_MODEL_ID || 'eu.anthropic.claude-haiku-4-5-20251001-v1:0',
-      messages: [{ role: 'user', content: [{ text: `You are evaluating a CMS caseworker training call.
+      messages: [{ role: 'user', content: [{ text: `You are evaluating a CBS caseworker training call.
 
 SCENARIO: "${scenarioTitle}"
 CALLER: ${callerName}
