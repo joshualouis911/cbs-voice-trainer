@@ -47,8 +47,8 @@ Median time from reply text to first audio, from live test calls on 3–4 Decemb
 | Engine | Time to first audio | Clones voices | Mid-reply pauses |
 | --- | --- | --- | --- |
 | ElevenLabs | 1.05 s | No* | none |
-| Amazon Polly | 1.42 s | No | none |
-| **CosyVoice 3, streaming** | **1.6–1.8 s** | Yes | brief, at most 0.41 s |
+| **Amazon Polly** | **1.42 s** | Yes† | none |
+| CosyVoice 3, streaming | 1.6–1.8 s | Yes | brief, at most 0.41 s |
 | Deepgram Flux | 1.89 s | No | 5 of 6 turns |
 | Qwen3-TTS, 3 Dec | 2.26 s | Yes | 4 of 21 turns |
 | Qwen3-TTS, re-test 4 Dec | 2.49 s | Yes | none |
@@ -56,10 +56,11 @@ Median time from reply text to first audio, from live test calls on 3–4 Decemb
 | CosyVoice 3, before streaming | 3.46 s | Yes | 2 of 10 turns |
 
 \* ElevenLabs can clone on its own platform; only its stock TTS was tested. The Chatterbox figure is approximate.
+† Polly clones work only in N. Virginia (D10, 7 December); they start as fast as its stock voices.
 
 Source: `[TIMING]` logs on cms-voice-gpu-dl, 3 Dec 2026 12:49–21:00; CosyVoice streaming from 3 live test calls after the first-chunk fix; Qwen3-TTS re-test 4 Dec 2026.
 
-The cloud voices start fastest but cannot clone a caller or keep data in the AWS account. Among the cloning engines, streamed CosyVoice now starts first, ahead of Chatterbox at about 2.5 s. Speech-to-text (246 ms) and the reply model's first sentence (524 ms) are the same for every engine.
+ElevenLabs starts fastest but sends reply text outside the AWS account. Since 7 December Polly can also clone, so it is now the fastest cloning voice, though its clones work only in N. Virginia (D10). Of the clones that stay in London, streamed CosyVoice starts first, ahead of Chatterbox at about 2.5 s. Speech-to-text (246 ms) and the reply model's first sentence (524 ms) are the same for every engine.
 
 **Simultaneous calls, 4 December.** A scripted volume test ran 1, 2, 3, 4 and 6 callers at once, 5 turns each. On one instance, Qwen3-TTS degraded most gently because it runs on its own SageMaker instance; the self-hosted engines queue for the shared GPU host.
 
