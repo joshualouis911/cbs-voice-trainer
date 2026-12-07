@@ -7,14 +7,14 @@ import asyncio, json, os, random, sys, time, boto3, websockets
 
 URL = os.getenv("VOICE_WS_URL", "ws://127.0.0.1:8000/ws/voice")
 LINES = [
-    "Hello, you're through to the Child Maintenance Service, my name is Alex. How can I help you today?",
+    "Hello, you're through to the Career Based Service, my name is Alex. How can I help you today?",
     "I'm sorry to hear that. Can I take your full name and your date of birth please?",
     "Thank you. And can you confirm the first line of your address for me?",
     "Okay, I can see your case here. When was the last payment you received?",
     "I understand. I'm going to look into the missed payments and contact the paying parent today.",
     "Is there anything else I can help you with today?",
 ]
-SP = ("You are Sarah Jones, a receiving parent calling the Child Maintenance Service because payments from your "
+SP = ("You are Sarah Jones, a receiving parent calling the Career Based Service because payments from your "
       "ex-partner have stopped for two months. Stay in character as the caller. Keep each reply to one to three "
       "sentences. Your date of birth is 4 May 1986 and you live at 12 Elm Road, Leeds.")
 pol = boto3.client("polly", region_name="eu-west-2")

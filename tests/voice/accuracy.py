@@ -14,7 +14,7 @@ import numpy as np
 
 URL = os.getenv("VOICE_WS_URL", "ws://127.0.0.1:8000/ws/voice")
 LINES = [
-    "Hello, you're through to the Child Maintenance Service, my name is Alex. How can I help you today?",
+    "Hello, you're through to the Career Based Service, my name is Alex. How can I help you today?",
     "Can I take your full name and your date of birth please?",
     "Thank you. Can you confirm the first line of your address and your postcode?",
     "I can see the last payment of two hundred and forty pounds was received on the fourteenth of October.",
@@ -25,7 +25,7 @@ LINES = [
     "I'm going to escalate this to the enforcement team, and you'll get a letter within ten working days.",
     "Is there anything else I can help you with today?",
 ]
-SP = ("You are Sarah Jones, a receiving parent calling the Child Maintenance Service because payments from your "
+SP = ("You are Sarah Jones, a receiving parent calling the Career Based Service because payments from your "
       "ex-partner have stopped for two months. Stay in character as the caller. Keep each reply to one to three "
       "sentences. Your date of birth is 4 May 1986 and you live at 12 Elm Road, Leeds, LS6 2AB.")
 SIL = b"\x00" * 1024

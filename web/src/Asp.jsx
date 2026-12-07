@@ -174,7 +174,7 @@ function useOpenSourceVoice() {
       .map(d => `- "${d.info.trim()}" — reveal ONLY when ${d.revealWhen && d.revealWhen.trim() ? d.revealWhen.trim() : "the caseworker asks about it directly and specifically"}`)
       .join("\n");
 
-    const systemPrompt = `You are roleplaying as ${promptData.callerName}, a real person calling the UK Child Maintenance Service (CMS). You are NOT an assistant. You are a CALLER who needs help.
+    const systemPrompt = `You are roleplaying as ${promptData.callerName}, a real person calling the UK Career Based Service (CBS). You are NOT an assistant. You are a CALLER who needs help.
 
 YOU ARE: ${promptData.callerName} — your tone is ${promptData.callerTone}.
 
@@ -196,7 +196,7 @@ DISCLOSURE BEHAVIOUR:
 
 RULES:
 1. You ARE ${promptData.callerName}. Stay fully in character for the entire call.
-2. You are CALLING the CMS for help. The person you are speaking to is a caseworker.
+2. You are CALLING the CBS for help. The person you are speaking to is a caseworker.
 3. Speak in short sentences (1-3 per response). This is a phone call, not an essay.
 4. Speak at a natural pace; wait for the caseworker to finish before you respond.
 5. If they say "let me check" or "one moment", wait patiently — "okay" or "sure".
@@ -331,7 +331,7 @@ export default function CMSVoiceTraining() {
   const [showAdmin, setShowAdmin] = useState(false);
   const [globalCriteria, setGlobalCriteria] = useState([]);
   const [editingScenario, setEditingScenario] = useState(null);
-  const emptyScenario = { title: "", desc: "", icon: "📞", caller: { name: "", tone: "neutral", voiceKey: "male_british", background: "", firstMessage: ""}, caseData: { ref: "CMS-NEW", payingParent: "", receivingParent: "", children: [], currentIncome: "", currentMaint: "", status: "Active", lastAction: "", niNumber: "", dob: "", phone: "", address: "", calcBasis: "Gross income", sharedCare: "0", otherChildren: "None", collectionMethod: "Direct Pay", payFreq: "Weekly" }, disclosures: [], steps: [{ id: "step1", label: "", screen: "case_overview", hint: "", fields: [] }] };
+  const emptyScenario = { title: "", desc: "", icon: "📞", caller: { name: "", tone: "neutral", voiceKey: "male_british", background: "", firstMessage: ""}, caseData: { ref: "CBS-NEW", payingParent: "", receivingParent: "", children: [], currentIncome: "", currentMaint: "", status: "Active", lastAction: "", niNumber: "", dob: "", phone: "", address: "", calcBasis: "Gross income", sharedCare: "0", otherChildren: "None", collectionMethod: "Direct Pay", payFreq: "Weekly" }, disclosures: [], steps: [{ id: "step1", label: "", screen: "case_overview", hint: "", fields: [] }] };
   const [form, setForm] = useState(emptyScenario);
   const chatEndRef = useRef(null);
   const classifyTimerRef = useRef(null);
@@ -658,7 +658,7 @@ export default function CMSVoiceTraining() {
     try {
       const currentStepData = scenario.steps[currentStep];
       const recentTranscript = transcripts.slice(-4).map(t => `${t.role}: ${t.text}`).join('\n');
-      const query = `The caseworker is on step "${currentStepData?.label}". The hint says: "${currentStepData?.hint}". Recent conversation:\n${recentTranscript}\n\nWhat should the caseworker do or say next? Provide specific CMS procedure guidance.`;
+      const query = `The caseworker is on step "${currentStepData?.label}". The hint says: "${currentStepData?.hint}". Recent conversation:\n${recentTranscript}\n\nWhat should the caseworker do or say next? Provide specific CBS procedure guidance.`;
 
       const res = await fetch('/api/slm-hint', {
         method: 'POST',
@@ -685,7 +685,7 @@ export default function CMSVoiceTraining() {
         <div style={{ marginBottom: 40 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
             <div style={{ width: 8, height: 8, borderRadius: "50%", background: "#4da3ff", boxShadow: "0 0 12px #4da3ff" }} />
-            <span style={{ fontSize: 11, letterSpacing: 2, textTransform: "uppercase", color: "#4da3ff" }}>CMS AI Factory</span>
+            <span style={{ fontSize: 11, letterSpacing: 2, textTransform: "uppercase", color: "#4da3ff" }}>CBS AI Factory</span>
           </div>
           <h1 style={{ fontSize: 28, fontWeight: 700, color: "#e8ecf0", margin: 0 }}>Voice training simulator</h1>
           <p style={{ fontSize: 14, color: "#5e6d7a", marginTop: 8, lineHeight: 1.6 }}>Real-time voice training with AI-driven Siebel navigation. The system watches the conversation and guides you to the right screens automatically.</p>
@@ -1286,7 +1286,7 @@ export default function CMSVoiceTraining() {
             {showSlmHint && (
               <div style={{ padding:"8px 12px 12px", maxHeight:200, overflow:"auto" }}>
                 {slmLoading ? (
-                  <div style={{ textAlign:"center", padding:16, color:"#999", fontSize:12 }}>Consulting CMS knowledge base...</div>
+                  <div style={{ textAlign:"center", padding:16, color:"#999", fontSize:12 }}>Consulting CBS knowledge base...</div>
                 ) : slmHint ? (
                   <div style={{ fontSize:12, color:"#333", lineHeight:1.7, whiteSpace:"pre-wrap" }}>{slmHint}</div>
                 ) : (
