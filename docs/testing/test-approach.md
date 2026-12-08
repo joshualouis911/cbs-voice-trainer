@@ -134,6 +134,40 @@ Tests run against the shared GPU server in eu-west-2 using scripted speech, so e
 - The scripts are in the repository under `tests/voice/` ([PR #7](https://github.com/joshualouis911/cbs-voice-trainer/pull/7)), with a README on how to run them; results are kept on the server under `/home/ubuntu/loadtest/`.
 - The Josh and Clone-Audio Polly clones run in N. Virginia (us-east-1), the only region where cloning works for this account; every other voice and Transcribe run in London (decision D10).
 
+## Testing the accent of cloned voices
+
+Polly clones English voices only as US English, so every new clone is checked for a British accent and British content before it is offered in scenarios. Four checks run in order; a clone goes into the app only when all four pass.
+
+| Check | Test | What it answers | Pass when |
+| --- | --- | --- | --- |
+| 1. Recording quality | C-02, `voice_qc.py` | Is the source recording clean enough to clone? | Pass from `voice_qc.py`; 2 to 10 minutes of one consenting speaker recommended |
+| 2. Likeness | A-05, `clone_eval.py` | Does the clone sound like the speaker? | Likeness ≥ 0.90 and within about 0.05 of the speaker compared with themselves |
+| 3. Accent and content | A-04, `accent_eval.py` | Does it keep a British accent and say British words, formats, names and places correctly? | Word errors ≤ 5%; share of clips labelled English close to the real speaker's own; no US forms or misread names left unflagged |
+| 4. Human ear | UAT-02 listening test | Do British listeners hear it as natural and British? | Average ≥ 4 of 5; no word flagged by more than 2 listeners |
+
+**Step by step**
+
+1. **Check the recording.** Run `voice_qc.py` on the speaker's recording and confirm the speaker's consent before the clone is made.
+2. **Make the clone in N. Virginia** (us-east-1), the only region where cloning works for this account, and add it to `POLLY_VOICES` as `<voice id>:generative:us-east-1` so the server sends it the respelled text.
+3. **Measure likeness** with `clone_eval.py`, using clips of the speaker that were not used to make the clone. It scores the clone against the speaker compared with themselves (the best possible) and against stock Polly voices (strangers).
+4. **Run the British script** with `accent_eval.py`, which sends 29 lines through the server's own text clean-up and Polly code, exactly as a live call does: accent giveaways (car, water, can't, bath, schedule, route, zed), UK formats (pounds, dates, postcodes, National Insurance and 07700 numbers), names and places (Keighley, Leicester, Siobhan, Niamh) and emotional lines with bare stage directions. Include Amy and Brian as the British reference, and the speaker's own recordings so the accent label can be compared with how the real speaker scores.
+5. **Read the report.** Word errors after Whisper's English normaliser; US terms heard (aluminum, spelled, zee); stage directions spoken; the share of clips labelled England, Scotland or Wales by the CommonAccent classifier.
+6. **Fix what respelling can fix.** Add any misread UK word or name to `US_VOICE_RESPELL`, add a line for it to the script, and rerun step 4. Check the change by ear too: "shed-yool" was heard as "shady hole" and had to become "shedjool". Drop a respelling that makes the voice worse; some words, such as "aluminium", cannot be fixed this way.
+7. **Run the listening test.** Put the clone's clips into the shuffled pack with the stock voices and the real speaker, and have 5 to 10 British listeners score them on the scoring sheet without knowing which is which.
+8. **Record the result** in the baseline results and defect log, and decide whether the clone is offered in scenarios.
+
+Commands (inside the voice-server container; see `tests/voice/README.md`):
+
+```
+python clone_eval.py /tmp/clone_eval us-east-1 josh=vc-e785390338:/tmp/clone_prep/josh_*.wav
+python accent_eval.py /tmp/accent_out \
+  --voice "Josh=vc-e785390338:generative:us-east-1@/tmp/clone_prep/josh_*.wav" --voice Amy=Amy:generative
+```
+
+**Reading the accent label.** The classifier says which accent a clip sounds like, not whether it is good. Compare each clone with its own speaker, not with 100%: the real josh-voice recordings are labelled mostly Indian English, so the Josh clone's 45–59% English labels reflect the speaker as well as the clone. A clone that scores well below its own speaker, or that the listeners hear as American, fails.
+
+**Results so far (7 December):** Clone-Audio passed checks 2 and 3 (likeness 0.92, word errors 4.2–4.8%, 90–100% of clips labelled English). Josh passed check 2 (likeness 0.93) but had more word errors (6.2–6.8%) and kept some US forms such as "aluminum". Neither has had the listening test yet.
+
 ## How to run a test cycle
 
 ![Every change reruns the tests that cover it before release](img/test-cycle.png)
