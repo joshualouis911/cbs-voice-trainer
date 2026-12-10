@@ -207,19 +207,43 @@ const CRITERIA_FILE = join(__dirname, 'evaluation-criteria.json');
 app.get('/api/criteria', async (req, res) => { try { res.json({ criteria: JSON.parse(await readFile(CRITERIA_FILE, 'utf-8')) }); } catch { res.json({ criteria: [] }); } });
 app.post('/api/criteria', async (req, res) => { await writeFile(CRITERIA_FILE, JSON.stringify(req.body.criteria, null, 2)); res.json({ saved: true }); });
 
-// ── TTS Narration (proxy to GPU server) ──
+// ── TTS Narration (proxy to GPU server or remote CloudFront) ──
 app.post('/api/narrate', async (req, res) => {
   try {
     const { text, voiceKey, ttsEngine, elevenVoiceId, pollyVoiceId, deepgramVoiceId } = req.body;
     if (!text) return res.status(400).json({ error: 'No text' });
-    const r = await fetch(GPU_HEALTH_URL.replace('/health', '/narrate'), {
+    const payload = JSON.stringify({
+      text,
+      voiceKey: voiceKey || 'british_male',
+      ttsEngine: ttsEngine || 'chatterbox',
+      elevenVoiceId: elevenVoiceId || '',
+      pollyVoiceId: pollyVoiceId || '',
+      deepgramVoiceId: deepgramVoiceId || '',
+    });
+
+    const isRemoteWebProxy = GPU_HEALTH_URL.includes('/api/voice-health');
+    const targetUrl = isRemoteWebProxy
+      ? GPU_HEALTH_URL.replace('/api/voice-health', '/api/narrate')
+      : GPU_HEALTH_URL.replace('/health', '/narrate');
+
+    const r = await fetch(targetUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, voiceKey: voiceKey || 'british_male', ttsEngine: ttsEngine || 'chatterbox', elevenVoiceId: elevenVoiceId || '', pollyVoiceId: pollyVoiceId || '', deepgramVoiceId: deepgramVoiceId || '' }),
+      body: payload,
     });
+
+    if (isRemoteWebProxy) {
+      if (!r.ok) return res.status(r.status).json({ error: 'Remote narration failed' });
+      const pcm = Buffer.from(await r.arrayBuffer());
+      res.set({
+        'Content-Type': 'application/octet-stream',
+        'X-Sample-Rate': r.headers.get('x-sample-rate') || '24000',
+        'Content-Length': pcm.length,
+      });
+      return res.end(pcm);
+    }
+
     const data = await r.json();
-    // The browser plays this response as raw int16 PCM (streamNarration). Sending the JSON
-    // itself made it play the JSON text as audio - loud static after every session.
     if (!r.ok || !data.audio) return res.status(r.status === 200 ? 502 : r.status).json({ error: data.detail || 'No audio' });
     const pcm = Buffer.from(data.audio, 'base64');
     res.set({ 'Content-Type': 'application/octet-stream', 'X-Sample-Rate': String(data.sampleRate || 24000), 'Content-Length': pcm.length });
@@ -229,15 +253,15 @@ app.post('/api/narrate', async (req, res) => {
   }
 });
 
-// ── Voice config (local, not proxied) ──
-
 // ── Voice config (proxy to GPU server) ──
 app.get('/api/voice-config', async (req, res) => {
   try {
-    const r = await fetch(GPU_HEALTH_URL.replace('/health', '/config'));
+    const targetUrl = GPU_HEALTH_URL.includes('/api/voice-health')
+      ? GPU_HEALTH_URL.replace('/api/voice-health', '/api/voice-config')
+      : GPU_HEALTH_URL.replace('/health', '/config');
+    const r = await fetch(targetUrl);
     res.json(await r.json());
   } catch (e) {
-    // Fallback defaults if GPU server is down
     res.json({ silenceDurationMs: 500, vadThreshold: 0.5, minAudioBytes: 12000, aiCooldownMs: 200 });
   }
 });
