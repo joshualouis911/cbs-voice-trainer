@@ -92,4 +92,27 @@ describe('Express API Route Unit Tests (Offline)', () => {
     });
     assert.equal(r.status, 400);
   });
+
+  it('GET /api/voice-health and /api/voice-config handle offline GPU server gracefully', async () => {
+    const vh = await fetch(`${baseUrl}/api/voice-health`);
+    assert.equal(vh.status, 200);
+    const vc = await fetch(`${baseUrl}/api/voice-config`);
+    assert.equal(vc.status, 200);
+    const vcData = await vc.json();
+    assert.ok(vcData.silenceDurationMs !== undefined);
+  });
+
+  it('GET /api/voices returns voices array cleanly', async () => {
+    const r = await fetch(`${baseUrl}/api/voices`);
+    assert.equal(r.status, 200);
+    const data = await r.json();
+    assert.ok(Array.isArray(data.voices));
+  });
+
+  it('GET /api/metrics returns metrics array', async () => {
+    const r = await fetch(`${baseUrl}/api/metrics`);
+    assert.equal(r.status, 200);
+    const data = await r.json();
+    assert.ok(Array.isArray(data.metrics));
+  });
 });
