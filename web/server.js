@@ -92,7 +92,7 @@ app.post('/api/chat-turn', async (req, res) => {
   }
   try {
     const cmd = new ConverseCommand({
-      modelId: process.env.EVALUATE_MODEL_ID || 'eu.anthropic.claude-haiku-4-5-20251001-v1:0',
+      modelId: process.env.EVALUATE_MODEL_ID || 'amazon.nova-pro-v1:0',
       system: [{ text: systemPrompt }],
       messages: messages.map((m) => ({ role: m.role, content: [{ text: m.text }] })),
       inferenceConfig: { maxTokens: 220, temperature: 0.7 },
@@ -131,7 +131,7 @@ app.post('/api/evaluate', async (req, res) => {
     const sd = steps.map((s, i) => `Step ${i+1}: ${s.label} - ${s.hint}`).join('\n');
     const truncatedTranscript = transcript.length > 6000 ? transcript.slice(-6000) : transcript;
     const cmd = new ConverseCommand({
-      modelId: process.env.EVALUATE_MODEL_ID || 'eu.anthropic.claude-haiku-4-5-20251001-v1:0',
+      modelId: process.env.EVALUATE_MODEL_ID || 'amazon.nova-pro-v1:0',
       messages: [{ role: 'user', content: [{ text: `You are an expert UK public-sector telephony learning & development coach.
 Evaluate the learner's communication skills in this practice call.
 
