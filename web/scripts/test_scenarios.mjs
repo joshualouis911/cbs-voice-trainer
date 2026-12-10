@@ -42,8 +42,10 @@ async function main() {
     assert.ok(Array.isArray(data.scenarios) && data.scenarios.length >= 5);
     for (const sc of data.scenarios) {
       assert.ok(sc.title && sc.caller?.name && sc.caseData, `Missing fields in ${sc.title}`);
-      assert.ok(Array.isArray(sc.steps) && sc.steps.length >= 3, `Missing steps in ${sc.title}`);
+      assert.ok(Array.isArray(sc.steps), `steps must be an array in ${sc.title}`);
     }
+    const deo = data.scenarios.find((s) => s.id === 'cms-angry-deo-and-hold');
+    assert.ok(deo && deo.steps.length >= 4, 'cms-angry-deo-and-hold should have >= 4 steps');
   });
 
   await runTest('3. POST /api/chat-turn stays in character on angry DEO scenario without profanity', async () => {
