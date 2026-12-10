@@ -1,0 +1,173 @@
+/* GOV.UK Design System overrides & simulator-specific accessible styles */
+
+.govuk-main-wrapper {
+  padding-top: 16px;
+  padding-bottom: 20px;
+}
+
+.sim-call-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  background: #f3f2f1;
+  border-left: 5px solid #1d70b8;
+  margin-bottom: 14px;
+}
+
+.sim-call-header__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sim-call-header__actions {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.sim-call-header__actions .govuk-button {
+  margin-bottom: 0;
+  padding: 6px 12px;
+  font-size: 15px;
+  white-space: nowrap;
+}
+
+.sim-settings-drawer {
+  background: #f8f8f8;
+  border: 1px solid #b1b4b6;
+  border-left: 4px solid #505a5f;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 14px;
+}
+
+.sim-transcript-box {
+  border: 2px solid #b1b4b6;
+  background: #ffffff;
+  padding: 14px;
+  height: 270px;
+  overflow-y: auto;
+  margin-bottom: 12px;
+}
+
+.sim-turn {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-left: 4px solid #b1b4b6;
+  background: #f3f2f1;
+}
+
+.sim-turn--user {
+  border-left-color: #1d70b8;
+  background: #f0f6fb;
+}
+
+.sim-turn--assistant {
+  border-left-color: #00703c;
+  background: #f3f8f5;
+}
+
+.sim-workspace-panel {
+  border: 1px solid #b1b4b6;
+  background: #f8f8f8;
+  padding: 14px;
+}
+
+.sim-tab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 2px solid #1d70b8;
+  margin-bottom: 12px;
+}
+
+.sim-tab-btn {
+  font-family: inherit;
+  font-size: 15px;
+  padding: 7px 10px;
+  border: 1px solid #b1b4b6;
+  border-bottom: none;
+  background: #f3f2f1;
+  color: #0b0c0c;
+  cursor: pointer;
+}
+
+.sim-tab-btn[aria-selected="true"] {
+  background: #1d70b8;
+  color: #ffffff;
+  border-color: #1d70b8;
+  font-weight: 700;
+}
+
+.sim-case-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 14px;
+  margin: 0;
+}
+
+.sim-case-grid__item {
+  border-bottom: 1px solid #dee0e2;
+  padding-bottom: 4px;
+}
+
+.sim-case-grid__key {
+  font-size: 12px;
+  font-weight: 700;
+  color: #505a5f;
+  margin: 0;
+}
+
+.sim-case-grid__val {
+  font-size: 14px;
+  color: #0b0c0c;
+  margin: 0;
+}
+
+.sim-checklist-compact .govuk-checkboxes__item {
+  min-height: 28px;
+  margin-bottom: 2px;
+  padding-left: 32px;
+}
+
+.sim-checklist-compact .govuk-checkboxes__label {
+  padding: 3px 0 3px 6px;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+
+.sim-checklist-compact .govuk-checkboxes__input {
+  width: 24px;
+  height: 24px;
+  top: 2px;
+}
+
+.sim-checklist-compact .govuk-checkboxes__label::before {
+  width: 24px;
+  height: 24px;
+  top: 2px;
+}
+
+.sim-checklist-compact .govuk-checkboxes__label::after {
+  top: 8px;
+  left: 5px;
+  width: 11px;
+  height: 6px;
+  border-width: 0 0 3px 3px;
+}
+
+.sim-quote {
+  border-left: 4px solid #505a5f;
+  padding-left: 12px;
+  margin: 6px 0;
+  color: #0b0c0c;
+  font-style: italic;
+}

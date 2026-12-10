@@ -52,101 +52,137 @@ app.get('/api/voice-health', async (req, res) => {
   catch (e) { res.json({ status: 'unavailable', error: e.message }); }
 });
 
-// ── Classify ──
+// ── Classify & Live Checklist Guidance ──
 app.post('/api/classify', async (req, res) => {
   const { transcript, steps, currentStep } = req.body;
   if (!transcript) return res.status(400).json({ error: 'No transcript' });
   try {
     const cmd = new ConverseCommand({
       modelId: process.env.CLASSIFY_MODEL_ID || 'amazon.nova-pro-v1:0',
-      messages: [{ role: 'user', content: [{ text: `You are a CMS caseworker training system. Based on the conversation transcript, classify which screen the caseworker should be viewing.
-Available screens: case_overview, income_details, income_action, payment_history, notes_screen
-Training steps: ${JSON.stringify(steps)}
+      messages: [{ role: 'user', content: [{ text: `You are a CMS caseworker training system. Review the ENTIRE conversation transcript below and determine:
+1. Which screen the caseworker should be viewing.
+2. ALL step indices (0-based integers) from the training steps that the caseworker has clearly completed or addressed so far.
+3. A brief 1-sentence coaching hint for the next uncompleted step.
+
+Available screens: case_overview, income_details, income_action, payment_history, notes_screen, security_questions, change_address, new_roc
+Training steps (0-based):
+${(steps || []).map((s, i) => `${i}: ${s.label} — ${s.hint}`).join('\n')}
 Current step: ${currentStep}
-Recent transcript:\n${transcript}
-Respond ONLY with JSON: {"screen":"screen_id","step":step_number,"highlight":["field1"],"guidance":"one sentence"}` }] }],
-      inferenceConfig: { maxTokens: 200, temperature: 0.1 },
+
+Conversation transcript:
+${transcript}
+
+Respond ONLY with JSON: {"screen":"screen_id","step":0,"completedIndices":[0],"highlight":["field1"],"guidance":"one sentence"}` }] }],
+      inferenceConfig: { maxTokens: 250, temperature: 0.1 },
     });
     const r = await bedrockClient.send(cmd);
     const text = r.output?.message?.content?.[0]?.text || '{}';
-    res.json(JSON.parse(text.replace(/```json|```/g, '').trim()));
+    const cleaned = text.replace(/```json|```/g, '').trim();
+    const s = cleaned.indexOf('{');
+    const e = cleaned.lastIndexOf('}');
+    res.json(JSON.parse(s >= 0 && e > s ? cleaned.slice(s, e + 1) : cleaned));
   } catch (e) { console.error('[Classify]', e.message); res.status(500).json({ error: 'Classification failed' }); }
 });
 
-// ── Evaluate ──
+// ── Text / Assistive Mode Turn (Agreed Scope Section 8) ──
+app.post('/api/chat-turn', async (req, res) => {
+  const { systemPrompt, messages } = req.body;
+  if (!systemPrompt || !Array.isArray(messages) || messages.length === 0) {
+    return res.status(400).json({ error: 'Missing systemPrompt or messages' });
+  }
+  try {
+    const cmd = new ConverseCommand({
+      modelId: process.env.EVALUATE_MODEL_ID || 'eu.anthropic.claude-haiku-4-5-20251001-v1:0',
+      system: [{ text: systemPrompt }],
+      messages: messages.map((m) => ({ role: m.role, content: [{ text: m.text }] })),
+      inferenceConfig: { maxTokens: 220, temperature: 0.7 },
+    });
+    const r = await bedrockClient.send(cmd);
+    const reply = r.output?.message?.content?.[0]?.text?.trim() || '';
+    res.json({ text: reply });
+  } catch (e) {
+    console.error('[ChatTurn]', e.message);
+    res.status(500).json({ error: 'Text turn failed: ' + e.message });
+  }
+});
+
+// ── Evaluate (Agreed Scope Sections 6 & 7 — Developmental, No Pass/Fail) ──
 app.post('/api/evaluate', async (req, res) => {
   const { transcript, steps, callerName, scenarioTitle, criteria } = req.body;
   console.log('[Evaluate] Received:', { transcriptLen: transcript?.length, stepsLen: steps?.length, callerName });
   if (!steps) return res.status(400).json({ error: 'Missing steps' });
   if (!transcript || transcript.length < 10) {
     return res.json({
-      callerFeedback: { narrative: 'The call was too short to evaluate properly.', positives: [], improvements: ['Try having a longer conversation before ending the call.'] },
-      scores: steps.map((s, i) => ({ step: i, label: s.label, score: 1, status: 'missed', feedback: 'Not reached' })),
-      quality: {},
-      overallFeedback: 'Call was too short for a meaningful evaluation.',
-      overallScore: 1,
+      overallSummary: 'The call was too short to generate detailed developmental feedback. Try completing a few more turns before ending the call.',
+      strengths: [],
+      areasForImprovement: [{ point: 'Extend the practice conversation', quote: 'Call ended early', suggestedAlternative: 'Greet the caller, verify identity, and explore their query before wrapping up.' }],
+      criteria: [],
+      callerFeedback: { narrative: `Hi, it's ${callerName || 'the caller'} here. To be honest the call was quite short so there isn't much to go on.`, positives: [], improvements: ['Try having a longer conversation before ending the call.'] },
     });
   }
   try {
     const cl = criteria || [
       { key: "activeListen", label: "Active Listening", description: "Demonstrating understanding and capturing details accurately." },
-      { key: "toneEmpathy", label: "Tone & Empathy", description: "Professional, respectful voice, especially with frustrated callers." },
-      { key: "clarity", label: "Communication Clarity", description: "Explaining solutions using simple language." },
-      { key: "flow", label: "Conversation Flow", description: "Guiding the pace from greeting to conclusion." },
+      { key: "toneEmpathy", label: "Empathy & Tone", description: "Calm, respectful, non-defensive voice, especially with frustrated or angry callers." },
+      { key: "clarity", label: "Clarity of Explanation", description: "Explaining solutions in plain English without jargon." },
+      { key: "flow", label: "Call Control & Process", description: "Guiding the pace logically from security verification to next steps." },
     ];
-    const cp = cl.map(c => `- ${c.label}: ${c.description}`).join('\n');
-    const cj = cl.map(c => `"${c.key}": {"score": 1-5, "feedback": "1 sentence"}`).join(',\n    ');
+    const cp = cl.map(c => `- ${c.id || c.key} (${c.label}): ${c.description}`).join('\n');
     const sd = steps.map((s, i) => `Step ${i+1}: ${s.label} - ${s.hint}`).join('\n');
     const truncatedTranscript = transcript.length > 6000 ? transcript.slice(-6000) : transcript;
     const cmd = new ConverseCommand({
       modelId: process.env.EVALUATE_MODEL_ID || 'eu.anthropic.claude-haiku-4-5-20251001-v1:0',
-      messages: [{ role: 'user', content: [{ text: `You are evaluating a CMS caseworker training call.
+      messages: [{ role: 'user', content: [{ text: `You are an expert UK public-sector telephony learning & development coach.
+Evaluate the learner's communication skills in this practice call.
+
+CRITICAL RULES (Agreed Scope Section 6 & 15):
+1. Feedback MUST be developmental and constructive — NEVER issue a formal pass/fail verdict or numerical score (do NOT use 1-5 scores or percentages).
+2. ONLY reference things that ACTUALLY happened in the transcript. Quote verbatim from the learner's turns.
+3. Explain concretely how the learner could approach similar parts of the call differently next time.
 
 SCENARIO: "${scenarioTitle}"
 CALLER: ${callerName}
 STEPS:\n${sd}
+CRITERIA:\n${cp}
 
 TRANSCRIPT:\n${truncatedTranscript}
 
-Generate TWO types of feedback:
-
-1. CALLER FEEDBACK — You ARE ${callerName}. Write exactly as ${callerName} would speak on the phone giving honest feedback after the call. Start with "Hi, it's ${callerName} here."
-
-CRITICAL RULES FOR CALLER FEEDBACK:
-- ONLY reference things that ACTUALLY happened in the transcript above. Do NOT invent or assume anything.
-- If the call was very short, say so: "To be honest the call was quite short so there isn't much to go on."
-- Do NOT mention security checks, data gathering, or explanations unless they are explicitly in the transcript.
-- If a step was missed, say "I noticed you didn't ask me about..." rather than pretending it happened.
-- Keep feedback proportional to the call length. A 1-minute call should get 2-3 sentences, not a paragraph.
-- Be specific — quote or paraphrase actual words from the transcript, not imagined ones.
-
-2. SERVICE FEEDBACK — Professional assessment from a training supervisor perspective.
-
-QUALITY METRICS TO ASSESS:\n${cp}
-
-Respond ONLY with JSON:
+Respond ONLY with valid JSON matching this exact structure:
 {
+  "overallSummary": "2-3 sentence encouraging, developmental summary referencing only what happened.",
+  "strengths": [
+    { "point": "What the learner did well", "quote": "Exact quote from learner turn", "whyItWorked": "Positive impact on caller" }
+  ],
+  "areasForImprovement": [
+    { "point": "Area to develop", "quote": "Exact quote or missed opportunity", "suggestedAlternative": "Concrete example of what to say instead" }
+  ],
+  "criteria": [
+    { "id": "activeListen", "name": "Active Listening", "status": "Strong | Developing | Needs focus", "evidence": "Specific example from transcript", "coachingTip": "One practical tip for next attempt" }
+  ],
   "callerFeedback": {
-    "narrative": "Hi, it's ${callerName} here. [honest first-person feedback referencing specific moments from the call, 4-6 sentences]",
-    "positives": ["specific thing done well referencing the transcript"],
-    "improvements": ["specific actionable improvement with example of what to say instead"]
-  },
-  "steps": [{"step":0,"label":"","score":1-5,"status":"completed|partial|missed","feedback":""}],
-  "quality": {${cj}},
-  "overallFeedback": "2-3 sentence professional summary based ONLY on what happened in the transcript. If the call was short, note which steps were not reached rather than evaluating them.", 
-  "overallScore": 3.5
+    "narrative": "Hi, it's ${callerName} here. [honest 3-4 sentence first-person feedback referencing actual moments from the call]",
+    "positives": ["specific thing done well"],
+    "improvements": ["specific actionable suggestion"]
+  }
 }` }] }],
-      inferenceConfig: { maxTokens: 3000, temperature: 0.3 },
+      inferenceConfig: { maxTokens: 3200, temperature: 0.25 },
     });
     const r = await bedrockClient.send(cmd);
     const text = r.output?.message?.content?.[0]?.text || '{}';
-    let result; try { result = JSON.parse(text.replace(/```json|```/g, '').trim()); } catch { result = { steps: [], quality: {}, overallFeedback: 'Evaluation failed — try a shorter call.', callerFeedback: { narrative: '', positives: [], improvements: [] } }; }
+    const cleaned = text.replace(/```json\s*|```/g, '').trim();
+    const startIdx = cleaned.indexOf('{');
+    const endIdx = cleaned.lastIndexOf('}');
+    const jsonSlice = startIdx >= 0 && endIdx > startIdx ? cleaned.slice(startIdx, endIdx + 1) : cleaned;
+    let result;
+    try { result = JSON.parse(jsonSlice); } catch {
+      result = { overallSummary: 'Evaluation could not be parsed — please retry.', strengths: [], areasForImprovement: [], criteria: [], callerFeedback: { narrative: '', positives: [], improvements: [] } };
+    }
     res.json({
+      overallSummary: result.overallSummary || '',
+      strengths: result.strengths || [],
+      areasForImprovement: result.areasForImprovement || [],
+      criteria: result.criteria || [],
       callerFeedback: result.callerFeedback || { narrative: '', positives: [], improvements: [] },
-      scores: result.steps || [],
-      quality: result.quality || {},
-      overallFeedback: result.overallFeedback || '',
-      overallScore: result.overallScore || 0,
     });
   } catch (e) { console.error('[Evaluate]', e.message); res.status(500).json({ error: 'Evaluation failed' }); }
 });
