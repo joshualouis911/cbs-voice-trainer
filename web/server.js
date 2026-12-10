@@ -340,8 +340,11 @@ wss.on('connection', (clientWs) => {
   gpuWs.on('error', (e) => { console.error('[WSProxy] GPU err:', e.message); if (clientWs.readyState === WebSocket.OPEN) clientWs.close(); });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`
+export { app, server };
+
+if (process.env.NODE_ENV !== 'test') {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`
   ┌─────────────────────────────────────────────────┐
   │  CBS Voice Training v5 — Open Source             │
   │  http://0.0.0.0:${String(PORT).padEnd(33)}│
@@ -349,4 +352,5 @@ server.listen(PORT, '0.0.0.0', () => {
   │  GPU:    ${GPU_SERVER_URL.padEnd(39)}│
   │  Eval:   Bedrock Nova Pro                        │
   └─────────────────────────────────────────────────┘`);
-});
+  });
+}
