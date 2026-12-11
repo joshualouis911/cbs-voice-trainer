@@ -102,6 +102,7 @@ Per Core AI HLD Section 2 (*"Keep end-user authentication in the consuming servi
 - **First-Login & Temp Passwords:** Accounts created by a `LearningCoach` or `Admin` are flagged `mustChangePassword: true` with a one-time temporary password; login enforces password rotation before accessing any simulator route.
 - **Session Tokens:** Short-lived JWT (e.g. 60 min) signed with a secret from **AWS Secrets Manager**, stored in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie (never `localStorage`).
 - **Brute-Force Protection:** Track failed login attempts per account; lock account for 15 minutes after 5 consecutive failures.
+- **Initial Admin Bootstrap:** An idempotent startup/CLI seed script creates the first `Admin` account from AWS Secrets Manager (`INITIAL_ADMIN_SECRET_ARN`) only when no `Active` `Admin` exists, enforcing `mustChangePassword: true` on first sign-in.
 
 ---
 
@@ -140,6 +141,7 @@ Stores versioned scenario definitions so historical sessions always match the ex
 | `scenarioId` | String | Partition key (e.g. `cms-angry-deo-and-hold`) |
 | `version` | Number | Sort key (incremented on publish/amendment) |
 | `status` | String | `Draft` \| `InReview` \| `Published` \| `Retired` |
+| `isLatestPublished` | Boolean | `true` only on the active `Published` version (updated transactionally on publish so `Trainee` queries return one current version per scenario) |
 | `title` / `category` / `summary` | String | Scenario metadata |
 | `caller` | Map | `{ name, region, tone, voiceKey, background, opensCall, firstMessage, difficultyPrompts }` |
 | `caseData` | Map | 100% synthetic fictional case attributes (`ref`, `dob`, `niNumber`, `address`, etc.) |
@@ -227,6 +229,7 @@ Supports Agreed Scope Section 7 (post-release periodic SME sampling, bias/accent
 - **Resilience & Safe Failure:**
   - Connect/request timeout: `8s` for live caller turns, `15s` for post-call evaluation.
   - Bounded retries: max `2` retries with exponential jitter (`300ms`, `900ms`) on `429` / `503` only (never retry `400`/`401`/`403` guardrail rejections).
+  - Token & loop circuit-breakers: enforce `max_tokens` per request (`<= 400` live caller turn, `<= 1200` post-call evaluation), a per-session turn cap (`MAX_SESSION_TURNS`, e.g. `60`), and a hard call duration cap (`MAX_SESSION_DURATION_MIN`, e.g. `20`) to prevent runaway loops or unbounded spend.
   - Safe failure: If Core AI returns a guardrail block or outage, return a safe user-facing message (e.g. *"Caller service temporarily unavailable — please retry or switch to Text fallback"*); **never** bypass Core AI to call Bedrock directly.
 
 ### 7.2 Guardrails, PII & Schema Validation
@@ -237,6 +240,10 @@ Supports Agreed Scope Section 7 (post-release periodic SME sampling, bias/accent
 ### 7.3 Observability (OTEL → Langfuse)
 - Every session generates a `correlation_id` (`sessionId`) propagated across WebSocket turns, guidance calls, and post-call evaluation.
 - Export OpenTelemetry spans to the **Core AI OTEL Collector** with safe metadata attributes only: `application`, `environment`, `team`, `use_case`, `model_alias`, `prompt_version`, `correlation_id`, `workflow_step` (never log raw PII, auth cookies, or API keys).
+
+### 7.4 Threat Model & Cryptographic Assurance
+- **Threat Model Coverage (Pre-Build Sign-off):** Prompt injection / persona jailbreak (mitigated via server-side prompt construction, strict JSON schema validation, and Core AI Bedrock Guardrails), cross-cohort data access (mitigated via server-side RBAC on every DynamoDB query), and WebSocket/audio DoS (mitigated via JWT-authenticated upgrade, frame-size limits, and `MAX_SESSION_DURATION_MIN`).
+- **Cryptographic Compliance:** TLS 1.2+ in transit and AWS KMS at rest across DynamoDB and Secrets Manager; any non-FIPS algorithm usage (if applicable to speech/audio dependencies) must be logged as an approved cryptographic exception with InfoSec before `prod` go-live.
 
 ---
 
@@ -272,6 +279,7 @@ To keep infrastructure-as-code ownership cleanly with DevOps while meeting **Cor
 2. **IAM & Secrets:** Workload IAM role granting read access to `CORE_AI_SECRET_ARN` in AWS Secrets Manager, `dynamodb:*` scoped to the 4 `cms_voice_*` tables, `kms:Decrypt/GenerateDataKey` on the table KMS key, and `transcribe:StartStreamTranscription` / `polly:SynthesizeSpeech` / `sagemaker:InvokeEndpoint` for the speech tier.
 3. **Environment Segregation:** Isolated `dev`, `test`, `staging`, and `prod` accounts/environments, each with its own Core AI LiteLLM key, model aliases, and DynamoDB tables.
 4. **CI/CD & Continuity:** GitLab CI/CD pipeline running `npm test`, `vite build`, SAST/dependency/container/IaC scanning, and promotion gates; DynamoDB PITR & multi-AZ ECS tasks aligned to continuity targets (RTO `<= 1 hr`, RPO `<= 24 hr`).
+5. **Offboarding & Decommissioning:** User offboarding sets `cms_voice_users.status = Disabled` and revokes active session cookies; environment teardown revokes Core AI LiteLLM keys, exports any retained QA audit logs, and schedules DynamoDB table and KMS key deletion per the approved retention policy.
 
 ---
 
