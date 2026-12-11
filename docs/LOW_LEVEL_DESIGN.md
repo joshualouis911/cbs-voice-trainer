@@ -11,7 +11,7 @@
 
 This Low-Level Design (LLD) defines the production MVP architecture, data model, authentication/RBAC, Core AI integration, scenario lifecycle, and API contracts for the **AI Telephony Voice Simulator**.
 
-It bridges the earlier POC work (`cbs-voice-trainer` GPU voice stack + GOV.UK Scope Alignment) into a maintainable, assurance-ready application design covering:
+It defines a maintainable, assurance-ready application design covering:
 - **DynamoDB-backed MVP Authentication, User Management & RBAC** (`Trainee`, `LearningCoach`, `Admin`), with a clean migration path to Microsoft Entra ID.
 - **Database-backed Scenario Lifecycle** (`Draft` → `In Review` → `Published` → `Retired`) for self-service authoring and joint approval (Agreed Scope Sections 4 & 12).
 - **100% Core AI LiteLLM Gateway Integration** for all generative AI / LLM calls (zero direct application-to-Bedrock calls), aligned with the DWP Core HLD Checklist.
@@ -72,7 +72,7 @@ Per the **DWP Core HLD Checklist**:
 | **Frontend UI** | React 18, Vite, `govuk-frontend` (GOV.UK Design System) | WCAG 2.2 AA compliance, consistent departmental look-and-feel, accessible forms/tables/tabs. |
 | **Browser Audio** | Web Audio API (`100 Hz` `BiquadFilterNode` + `AudioWorklet` `16 kHz` PCM), optional Silero WASM | Strips low-frequency fan/AC hum; zero desktop software installation. |
 | **Web BFF / API** | Node.js 22 LTS, Express, `ws`, `argon2` (or `bcryptjs`), `jsonwebtoken` | Single-runtime JS/TS alignment with React; lightweight WebSocket proxying and REST orchestration. |
-| **Voice / Speech Tier** | FastAPI (Python), per-call Silero VAD, Amazon Transcribe Streaming (`en-GB`), Qwen3-TTS (SageMaker) / Amazon Polly (`en-GB`) | Proven 10+ concurrent call handling in `eu-west-2`; UK accents & cloning support with Polly overflow. |
+| **Voice / Speech Tier** | FastAPI (Python), per-call Silero VAD, Amazon Transcribe Streaming (`en-GB`), Qwen3-TTS (SageMaker) / Amazon Polly (`en-GB`) | Supports concurrent real-time voice sessions in `eu-west-2` with UK regional accents and managed Polly overflow. |
 | **AI Gateway** | Core AI LiteLLM (OpenAI-compatible REST), Bedrock Guardrails, Presidio PII, OTEL → Langfuse | Enforces model governance, PII redaction, and 30-day centralised AI tracing. |
 | **Database** | Amazon DynamoDB (`eu-west-2`, On-Demand, AWS KMS, TTL enabled) | Serverless scaling, native JSON document fit for scenarios/feedback, automatic retention expiry via TTL. |
 | **Secrets & Config** | AWS Secrets Manager (IAM role retrieval) + Environment Variables | Keeps LiteLLM API keys and JWT signing secrets out of code, containers, and GitLab variables. |
