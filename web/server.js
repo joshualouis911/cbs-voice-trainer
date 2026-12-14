@@ -48,7 +48,11 @@ app.get('/api/health', (req, res) => res.json({ status: 'ok', version: '5.0.0', 
 
 // ── GPU Voice Health ──
 app.get('/api/voice-health', async (req, res) => {
-  try { const r = await fetch(GPU_HEALTH_URL); res.json(await r.json()); }
+  try {
+    const r = await fetch(GPU_HEALTH_URL, { signal: AbortSignal.timeout(4000) });
+    if (!r.ok) return res.json({ status: 'unavailable', error: `HTTP ${r.status}` });
+    res.json(await r.json());
+  }
   catch (e) { res.json({ status: 'unavailable', error: e.message }); }
 });
 
@@ -259,7 +263,8 @@ app.get('/api/voice-config', async (req, res) => {
     const targetUrl = GPU_HEALTH_URL.includes('/api/voice-health')
       ? GPU_HEALTH_URL.replace('/api/voice-health', '/api/voice-config')
       : GPU_HEALTH_URL.replace('/health', '/config');
-    const r = await fetch(targetUrl);
+    const r = await fetch(targetUrl, { signal: AbortSignal.timeout(4000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     res.json(await r.json());
   } catch (e) {
     res.json({ silenceDurationMs: 500, vadThreshold: 0.5, minAudioBytes: 12000, aiCooldownMs: 200 });

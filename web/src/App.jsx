@@ -27,22 +27,36 @@ export default function App() {
   const voice = useCbsVoice();
 
   useEffect(() => {
-    Promise.all([
-      fetch('/api/scenarios').then((r) => r.json()).catch(() => ({ scenarios: [] })),
-      fetch('/api/voice-health').then((r) => r.json()).catch(() => null),
-    ]).then(([sc, vh]) => {
-      const list = sc.scenarios || [];
-      setScenarios(list);
-      if (vh) {
+    fetch('/api/scenarios')
+      .then((r) => r.json())
+      .then((sc) => {
+        const list = sc.scenarios || [];
+        setScenarios(list);
+        if (list[0]?.caller?.voiceKey) {
+          setConfig((prev) => ({
+            ...prev,
+            voiceKey: list[0].caller.voiceKey,
+          }));
+        }
+      })
+      .catch(() => setScenarios([]));
+
+    fetch('/api/voice-health')
+      .then((r) => r.json())
+      .then((vh) => {
+        if (!vh || vh.status === 'unavailable') {
+          setVoiceHealth(vh || { status: 'unavailable' });
+          return;
+        }
         setVoiceHealth(vh);
         setConfig((prev) => ({
           ...prev,
           ttsEngine: vh.default_tts_engine || prev.ttsEngine,
-          voiceKey: list[0]?.caller?.voiceKey || vh.voices?.[0] || prev.voiceKey,
+          voiceKey: prev.voiceKey || vh.voices?.[0],
           pollyVoiceId: vh.polly_voices?.[0]?.id || prev.pollyVoiceId,
         }));
-      }
-    });
+      })
+      .catch(() => setVoiceHealth({ status: 'unavailable' }));
   }, []);
 
   const currentScenario = scenarios[selectedIdx] || scenarios[0];
